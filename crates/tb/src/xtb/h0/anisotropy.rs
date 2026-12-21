@@ -160,42 +160,68 @@ pub fn gxtb_h0_anisotropy_field(structure: &Structure) -> Result<Array2<Real>> {
     let translations =
         crate::xtb::gxtb::gxtb_lattice_translations(structure, GXTB_H0_ANISOTROPY_CUTOFF)
             .map_err(|error| Error::InvalidInput(error.to_string()))?;
-    let mut field = Array2::zeros((structure.natoms, 3));
+    let nat = structure.natoms;
+    let positions: Vec<[Real; 3]> = structure
+        .positions
+        .iter()
+        .map(|p| [p.x, p.y, p.z])
+        .collect();
+    let trans_vecs: Vec<[Real; 3]> = (0..translations.nrows())
+        .map(|r| [translations[[r, 0]], translations[[r, 1]], translations[[r, 2]]])
+        .collect();
+    let row_work: Vec<usize> = (0..nat).map(|i| i.max(1)).collect();
+    let total_work: usize = row_work.iter().sum();
+    let chunks = crate::parallel::balanced_ranges(&row_work, 64);
+    let workers =
+        crate::parallel::thread_count(chunks.len(), total_work * trans_vecs.len().max(1), 1 << 12);
 
-    for iat in 0..structure.natoms {
-        let position_i = structure.positions[iat];
-        for jat in 0..iat {
-            let position_j = structure.positions[jat];
-            let pair_scale =
-                gxtb_h0_anisotropy_pair_scale(atomic_numbers[iat], atomic_numbers[jat])?;
-            let reference_distance =
-                gxtb_h0_anisotropy_reference_distance(atomic_numbers[iat], atomic_numbers[jat])?;
-            for itr in 0..translations.nrows() {
-                let rvec = [
-                    position_i.x - position_j.x - translations[[itr, 0]],
-                    position_i.y - position_j.y - translations[[itr, 1]],
-                    position_i.z - position_j.z - translations[[itr, 2]],
-                ];
-                let r2 = rvec[0] * rvec[0] + rvec[1] * rvec[1] + rvec[2] * rvec[2];
-                if r2 <= Real::EPSILON || r2 > cutoff2 {
-                    continue;
+    let parts = crate::parallel::map_dynamic(chunks, workers, |_, range| {
+        let mut loc_field = vec![[0.0 as Real; 3]; range.end];
+        for iat in range {
+            let pi = positions[iat];
+            let zi = atomic_numbers[iat];
+            for jat in 0..iat {
+                let pj = positions[jat];
+                let zj = atomic_numbers[jat];
+                let pair_scale = gxtb_h0_anisotropy_pair_scale(zi, zj)?;
+                let reference_distance = gxtb_h0_anisotropy_reference_distance(zi, zj)?;
+                let dx = pi[0] - pj[0];
+                let dy = pi[1] - pj[1];
+                let dz = pi[2] - pj[2];
+                for &t in &trans_vecs {
+                    let rvec = [dx - t[0], dy - t[1], dz - t[2]];
+                    let r2 = rvec[0] * rvec[0] + rvec[1] * rvec[1] + rvec[2] * rvec[2];
+                    if r2 <= Real::EPSILON || r2 > cutoff2 {
+                        continue;
+                    }
+                    let distance = r2.sqrt();
+                    let arg = -GXTB_H0_ANISOTROPY_STEEPNESS * (distance - reference_distance);
+                    let count = if arg < -6.5 {
+                        continue;
+                    } else if arg > 6.5 {
+                        1.0
+                    } else {
+                        0.5 * (1.0 + libm::erf(arg))
+                    };
+                    let prefactor = pair_scale * count;
+                    for component in 0..3 {
+                        let contribution = prefactor * rvec[component];
+                        loc_field[iat][component] -= contribution;
+                        loc_field[jat][component] += contribution;
+                    }
                 }
-                let distance = r2.sqrt();
-                let count = 0.5
-                    * (1.0
-                        + libm::erf(
-                            -GXTB_H0_ANISOTROPY_STEEPNESS * (distance - reference_distance),
-                        ));
-                let prefactor = pair_scale * count;
-                for component in 0..3 {
-                    let contribution = prefactor * rvec[component];
-                    // x86 `.A` worker 0x136e739..0x136e868 accumulates
-                    // `-prefactor*rvec` for iat and atomically adds
-                    // `+prefactor*rvec` for jat, with `rvec = r_i - r_j` (here
-                    // per lattice image, `rvec = r_i - r_j - T`).
-                    field[[iat, component]] -= contribution;
-                    field[[jat, component]] += contribution;
-                }
+            }
+        }
+        Ok::<_, Error>(loc_field)
+    })
+    .into_iter()
+    .collect::<Result<Vec<_>>>()?;
+
+    let mut field = Array2::zeros((nat, 3));
+    for part in parts {
+        for (atom, row) in part.iter().enumerate() {
+            for component in 0..3 {
+                field[[atom, component]] += row[component];
             }
         }
     }
@@ -1047,60 +1073,100 @@ pub fn gxtb_h0_anisotropy_field_gradient(
     let translations =
         crate::xtb::gxtb::gxtb_lattice_translations(structure, GXTB_H0_ANISOTROPY_CUTOFF)
             .map_err(|error| Error::InvalidInput(error.to_string()))?;
-    let mut result = GxtbCartesianDerivativeComponent::zeros(structure.natoms);
-    for iat in 0..structure.natoms {
-        let position_i = structure.positions[iat];
-        for jat in 0..iat {
-            let position_j = structure.positions[jat];
-            let pair_scale =
-                gxtb_h0_anisotropy_pair_scale(atomic_numbers[iat], atomic_numbers[jat])?;
-            let reference_distance =
-                gxtb_h0_anisotropy_reference_distance(atomic_numbers[iat], atomic_numbers[jat])?;
-            // The released x86 `get_anisotropy_gradient` outlined worker
-            // (FUN_01371eb1) traverses only the central-cell lower triangle
-            // (`jat < iat`) with no translation list; like the field producer
-            // above, the pair kernel is extended over the bounded lattice-image
-            // set so the derivative matches the periodic-corrected field
-            // (molecules keep the single zero translation and the released
-            // behavior).  Same-atom image pairs contribute no position
-            // derivative (`rvec = -T` is position-independent) and stay
-            // excluded.  Its scalar contraction uses field[j]-field[i] and
-            // accumulates the resulting pair vector into i while subtracting
-            // it from j.
-            let adjoint_difference = [
-                field_adjoint[[jat, 0]] - field_adjoint[[iat, 0]],
-                field_adjoint[[jat, 1]] - field_adjoint[[iat, 1]],
-                field_adjoint[[jat, 2]] - field_adjoint[[iat, 2]],
+    let nat = structure.natoms;
+    let periodic = structure.periodic != mctc::io::PeriodicBoundary::None;
+    let positions: Vec<[Real; 3]> = structure
+        .positions
+        .iter()
+        .map(|p| [p.x, p.y, p.z])
+        .collect();
+    let trans_vecs: Vec<[Real; 3]> = (0..translations.nrows())
+        .map(|r| [translations[[r, 0]], translations[[r, 1]], translations[[r, 2]]])
+        .collect();
+    let k_over_sqrt_pi = GXTB_H0_ANISOTROPY_STEEPNESS / std::f64::consts::PI.sqrt();
+    let row_work: Vec<usize> = (0..nat).map(|i| i.max(1)).collect();
+    let total_work: usize = row_work.iter().sum();
+    let chunks = crate::parallel::balanced_ranges(&row_work, 64);
+    let workers =
+        crate::parallel::thread_count(chunks.len(), total_work * trans_vecs.len().max(1), 1 << 12);
+
+    let parts = crate::parallel::map_dynamic(chunks, workers, |_, range| {
+        let mut loc_grad = vec![[0.0 as Real; 3]; range.end];
+        let mut loc_sigma = [[0.0 as Real; 3]; 3];
+        for iat in range {
+            let pi = positions[iat];
+            let zi = atomic_numbers[iat];
+            let fi = [
+                field_adjoint[[iat, 0]],
+                field_adjoint[[iat, 1]],
+                field_adjoint[[iat, 2]],
             ];
-            for itr in 0..translations.nrows() {
-                let rvec = [
-                    position_i.x - position_j.x - translations[[itr, 0]],
-                    position_i.y - position_j.y - translations[[itr, 1]],
-                    position_i.z - position_j.z - translations[[itr, 2]],
+            for jat in 0..iat {
+                let pj = positions[jat];
+                let zj = atomic_numbers[jat];
+                let pair_scale = gxtb_h0_anisotropy_pair_scale(zi, zj)?;
+                let reference_distance = gxtb_h0_anisotropy_reference_distance(zi, zj)?;
+                let adjoint_difference = [
+                    field_adjoint[[jat, 0]] - fi[0],
+                    field_adjoint[[jat, 1]] - fi[1],
+                    field_adjoint[[jat, 2]] - fi[2],
                 ];
-                let r2 = rvec.iter().map(|value| value * value).sum::<Real>();
-                if r2 <= Real::EPSILON || r2 > cutoff2 {
-                    continue;
-                }
-                let distance = r2.sqrt();
-                let argument = GXTB_H0_ANISOTROPY_STEEPNESS * (distance - reference_distance);
-                let count = 0.5 * (1.0 + libm::erf(-argument));
-                let count_derivative = -GXTB_H0_ANISOTROPY_STEEPNESS / std::f64::consts::PI.sqrt()
-                    * (-argument * argument).exp();
-                let dot = adjoint_difference[0] * rvec[0]
-                    + adjoint_difference[1] * rvec[1]
-                    + adjoint_difference[2] * rvec[2];
-                for component in 0..3 {
-                    let pair_gradient = pair_scale
-                        * (count * adjoint_difference[component]
-                            + count_derivative * dot * rvec[component] / distance);
-                    result.gradient[[iat, component]] += pair_gradient;
-                    result.gradient[[jat, component]] -= pair_gradient;
-                    if structure.periodic != mctc::io::PeriodicBoundary::None {
-                        for col in 0..3 {
-                            result.sigma[[component, col]] += pair_gradient * rvec[col];
+                let dx = pi[0] - pj[0];
+                let dy = pi[1] - pj[1];
+                let dz = pi[2] - pj[2];
+                for &t in &trans_vecs {
+                    let rvec = [dx - t[0], dy - t[1], dz - t[2]];
+                    let r2 = rvec[0] * rvec[0] + rvec[1] * rvec[1] + rvec[2] * rvec[2];
+                    if r2 <= Real::EPSILON || r2 > cutoff2 {
+                        continue;
+                    }
+                    let distance = r2.sqrt();
+                    let argument = GXTB_H0_ANISOTROPY_STEEPNESS * (distance - reference_distance);
+                    let (count, count_derivative) = if argument > 6.5 {
+                        continue;
+                    } else if argument < -6.5 {
+                        (1.0, 0.0)
+                    } else {
+                        (
+                            0.5 * (1.0 + libm::erf(-argument)),
+                            -k_over_sqrt_pi * (-argument * argument).exp(),
+                        )
+                    };
+                    let dot_val = adjoint_difference[0] * rvec[0]
+                        + adjoint_difference[1] * rvec[1]
+                        + adjoint_difference[2] * rvec[2];
+                    let radial_term = count_derivative * dot_val / distance;
+                    for component in 0..3 {
+                        let pair_gradient = pair_scale
+                            * (count * adjoint_difference[component]
+                                + radial_term * rvec[component]);
+                        loc_grad[iat][component] += pair_gradient;
+                        loc_grad[jat][component] -= pair_gradient;
+                        if periodic {
+                            for col in 0..3 {
+                                loc_sigma[component][col] += pair_gradient * rvec[col];
+                            }
                         }
                     }
+                }
+            }
+        }
+        Ok::<_, Error>((loc_grad, loc_sigma))
+    })
+    .into_iter()
+    .collect::<Result<Vec<_>>>()?;
+
+    let mut result = GxtbCartesianDerivativeComponent::zeros(nat);
+    for (loc_grad, loc_sigma) in parts {
+        for (atom, row) in loc_grad.iter().enumerate() {
+            for component in 0..3 {
+                result.gradient[[atom, component]] += row[component];
+            }
+        }
+        if periodic {
+            for row in 0..3 {
+                for col in 0..3 {
+                    result.sigma[[row, col]] += loc_sigma[row][col];
                 }
             }
         }

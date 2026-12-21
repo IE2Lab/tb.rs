@@ -522,6 +522,682 @@ impl ShellCoulombCache {
         Ok((gradient, sigma))
     }
 
+    pub(crate) fn periodic_shell_kernel_derivatives(
+        &mut self,
+        model: &EffectiveCoulomb,
+        structure: &Structure,
+        basis: &BasisSet,
+        charges: &[f64],
+        reference: &[f64],
+    ) -> crate::error::Result<FiniteShellKernelDerivatives> {
+        let nat = structure.natoms;
+        let nsh = basis.nsh;
+        if structure.periodic == mctc::io::PeriodicBoundary::None
+            || charges.len() != nsh
+            || reference.len() != nsh
+        {
+            return Err(Error::InvalidInput(format!(
+                "periodic shell-kernel derivatives need a periodic structure and {nsh} shell charges, got {}/{}",
+                charges.len(),
+                reference.len()
+            )));
+        }
+        let shell_hardness = model.charge.shell_hardness.as_ref().ok_or_else(|| {
+            Error::InvalidInput("periodic shell-kernel derivatives need shell hardnesses".into())
+        })?;
+        let atom_types = model.charge.atom_types.as_deref();
+        let blocks = ShellHubbardBlocks::new(
+            ShellHubbardSource::HarmonicShellHardness(shell_hardness),
+            atom_types,
+        );
+        let mut hardness = Vec::with_capacity(nsh);
+        for shell in 0..nsh {
+            let atom = basis.sh2at[shell];
+            let value =
+                shell_hardness[[shell - basis.ish_at[atom], blocks.atomic_type(structure, atom)]];
+            if !(value.is_finite() && value > 0.0) {
+                return Err(Error::InvalidInput(format!(
+                    "periodic shell-kernel derivative needs positive shell hardness, shell {shell} has {value}"
+                )));
+            }
+            hardness.push(value);
+        }
+        let geometry = self.periodic_geometry(structure)?.ok_or_else(|| {
+            Error::InvalidInput("periodic shell-kernel derivatives require a lattice".into())
+        })?;
+        let lattice = structure
+            .lattice
+            .as_ref()
+            .ok_or_else(|| {
+                Error::InvalidInput("periodic shell-kernel derivatives require a lattice".into())
+            })?
+            .vectors;
+        let volume = lattice.determinant().abs();
+        if !volume.is_finite() || volume <= EWD_TOL {
+            return Err(Error::InvalidInput(
+                "periodic shell-kernel derivatives lattice has invalid volume".into(),
+            ));
+        }
+
+        let alpha = geometry.alpha;
+        let alpha2 = alpha * alpha;
+        let sqrtpi = PI.sqrt();
+        let rcut = model.charge.rcut;
+        let ws = &geometry.ws;
+        let positions: Vec<[f64; 3]> = structure
+            .positions
+            .iter()
+            .map(|p| [p.x, p.y, p.z])
+            .collect();
+        let summed: Vec<f64> = charges
+            .iter()
+            .zip(reference)
+            .map(|(&q, &r)| q + r)
+            .collect();
+
+        // Atomic total charges Q_i and reference charges R_i for O(N * N_G) reciprocal Ewald.
+        let mut q_atom = vec![0.0_f64; nat];
+        let mut r_atom = vec![0.0_f64; nat];
+        for iat in 0..nat {
+            let ii = basis.ish_at[iat];
+            let nsh_i = basis.nsh_at[iat];
+            let mut qs = 0.0;
+            let mut rs = 0.0;
+            for local in 0..nsh_i {
+                qs += charges[ii + local];
+                rs += reference[ii + local];
+            }
+            q_atom[iat] = qs;
+            r_atom[iat] = rs;
+        }
+
+        let mut gradient = [Array2::zeros((nat, 3)), Array2::zeros((nat, 3))];
+        let mut sigma = [[[0.0_f64; 3]; 3]; 2];
+        let mut hardness_adjoint = [vec![0.0_f64; nsh], vec![0.0_f64; nsh]];
+
+        // 1. O(N_at * N_G) parallel structure-factor reciprocal gradient & stress for both TB2 & TB1-offsite.
+        let fac = 4.0 * PI / volume;
+        let g_terms: Vec<([f64; 3], f64, f64)> = (0..geometry.rtrans.ncols())
+            .filter_map(|itr| {
+                let g = [
+                    geometry.rtrans[[0, itr]],
+                    geometry.rtrans[[1, itr]],
+                    geometry.rtrans[[2, itr]],
+                ];
+                let g2 = dot3(g, g);
+                (g2 >= EWD_TOL).then(|| {
+                    let expk = fac * (-0.25 * g2 / alpha2).exp() / g2;
+                    let factor = 2.0 / g2 + 0.5 / alpha2;
+                    (g, expk, factor)
+                })
+            })
+            .collect();
+
+        if !g_terms.is_empty() {
+            let ng = g_terms.len();
+            let chunks = ng.min(64);
+            let workers = thread_count(chunks, ng * nat, 1 << 13);
+            let rec_parts: Vec<([Vec<[f64; 3]>; 2], [[[f64; 3]; 3]; 2])> =
+                crate::parallel::map_chunks(chunks, workers, |chunk| {
+                    let range = crate::parallel::chunk_range(ng, chunks, chunk);
+                    let mut loc_grad = std::array::from_fn(|_| vec![[0.0; 3]; nat]);
+                    let mut loc_sigma = [[[0.0; 3]; 3]; 2];
+                    let mut cos_i = vec![0.0; nat];
+                    let mut sin_i = vec![0.0; nat];
+                    for &(g, expk, factor) in &g_terms[range] {
+                        let mut qc = 0.0;
+                        let mut qs = 0.0;
+                        let mut rc = 0.0;
+                        let mut rs = 0.0;
+                        for i in 0..nat {
+                            let (s, c) = dot3(positions[i], g).sin_cos();
+                            cos_i[i] = c;
+                            sin_i[i] = s;
+                            let qi = q_atom[i];
+                            let ri = r_atom[i];
+                            qc += qi * c;
+                            qs += qi * s;
+                            rc += ri * c;
+                            rs += ri * s;
+                        }
+                        for i in 0..nat {
+                            let c = cos_i[i];
+                            let s = sin_i[i];
+                            let qi = q_atom[i];
+                            let ri = r_atom[i];
+                            let cs_q = c * qs - s * qc;
+                            let cs_r = c * rs - s * rc;
+                            let p0 = expk * qi * cs_q;
+                            let p1 = expk * (qi * cs_r + ri * cs_q);
+                            loc_grad[0][i][0] += p0 * g[0];
+                            loc_grad[0][i][1] += p0 * g[1];
+                            loc_grad[0][i][2] += p0 * g[2];
+                            loc_grad[1][i][0] += p1 * g[0];
+                            loc_grad[1][i][1] += p1 * g[1];
+                            loc_grad[1][i][2] += p1 * g[2];
+                        }
+                        let s0 = 0.5 * (qc * qc + qs * qs) * expk;
+                        let s1 = (qc * rc + qs * rs) * expk;
+                        for ic in 0..3 {
+                            for jc in 0..3 {
+                                let delta = if ic == jc { 1.0 } else { 0.0 };
+                                let tensor = factor * g[ic] * g[jc] - delta;
+                                loc_sigma[0][ic][jc] += s0 * tensor;
+                                loc_sigma[1][ic][jc] += s1 * tensor;
+                            }
+                        }
+                    }
+                    (loc_grad, loc_sigma)
+                });
+            for (loc_grad, loc_sigma) in rec_parts {
+                for k in 0..2 {
+                    for i in 0..nat {
+                        for a in 0..3 {
+                            gradient[k][[i, a]] += loc_grad[k][i][a];
+                        }
+                    }
+                    for ic in 0..3 {
+                        for jc in 0..3 {
+                            sigma[k][ic][jc] += loc_sigma[k][ic][jc];
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Parallel fused direct-space + hardness adjoint + rare EWD_TOL reciprocal-screening correction.
+        let dtrans_vecs: Vec<[f64; 3]> = (0..geometry.dtrans.ncols())
+            .map(|itr| [
+                geometry.dtrans[[0, itr]],
+                geometry.dtrans[[1, itr]],
+                geometry.dtrans[[2, itr]],
+            ])
+            .collect();
+        let mean_derivative = |lhs: f64, rhs: f64| {
+            let denom = lhs + rhs;
+            2.0 * rhs * rhs / (denom * denom)
+        };
+        let radial =
+            EffectiveCoulombRadialKernel::new(model.charge.gexp, model.charge.hubbard_screening);
+        let row_work: Vec<usize> = (0..nat)
+            .map(|i| {
+                let nsh_i = basis.nsh_at[i];
+                let pairs: usize = (0..=i).map(|j| nsh_i * basis.nsh_at[j]).sum();
+                pairs.max(1)
+            })
+            .collect();
+        let total_work: usize = row_work.iter().sum();
+        let chunks = balanced_ranges(&row_work, SHELL_COULOMB_GRADIENT_CHUNKS);
+        let workers = thread_count(chunks.len(), total_work * dtrans_vecs.len().max(1), 1 << 12);
+
+        struct ShortImage {
+            vec: [f64; 3],
+            r: f64,
+            inv_r2: f64,
+            inv_r3: f64,
+            fcut: f64,
+            dcut: f64,
+            atmp: f64,
+            radial: EffectiveCoulombRadialAtDistance,
+        }
+
+        let partials = crate::parallel::map_dynamic(chunks, workers, |_, range| {
+            let shell_end = basis.ish_at[range.end - 1] + basis.nsh_at[range.end - 1];
+            let mut part = FiniteShellKernelPartial {
+                gradient: std::array::from_fn(|_| vec![[0.0; 3]; range.end]),
+                sigma: [[[0.0; 3]; 3]; 2],
+                hardness: std::array::from_fn(|_| vec![0.0; shell_end]),
+            };
+            let mut gam_block = vec![0.0_f64; blocks.block_capacity(basis)];
+            let mut short_images: Vec<ShortImage> = Vec::with_capacity(64);
+            let max_block_shells = blocks.block_capacity(basis);
+            let mut w_quad_buf = vec![0.0_f64; max_block_shells];
+            let mut w_ref_buf = vec![0.0_f64; max_block_shells];
+
+            for iat in range {
+                let ii = basis.ish_at[iat];
+                let nsh_i = basis.nsh_at[iat];
+                let zi = blocks.row_type(structure, iat);
+
+                for jat in 0..iat {
+                    let jj = basis.ish_at[jat];
+                    let nsh_j = basis.nsh_at[jat];
+                    let zj = blocks.column_type(structure, jat);
+                    blocks.load(zi, zj, nsh_i, nsh_j, &mut gam_block);
+
+                    let nimg = ws.nimg[[iat, jat]];
+                    let mut w_atom_actual = [0.0_f64; 2];
+                    let mut any_screened_diff = nimg == 0;
+                    for local_ish in 0..nsh_i {
+                        let ish = ii + local_ish;
+                        let (qi, ri, si) = (charges[ish], reference[ish], summed[ish]);
+                        for local_jsh in 0..nsh_j {
+                            let jsh = jj + local_jsh;
+                            let (qj, rj, sj) = (charges[jsh], reference[jsh], summed[jsh]);
+                            let qij = qi * qj;
+                            let kept_q = f64::from(qij.abs() >= EWD_TOL);
+                            let kept_r = f64::from((ri * rj).abs() >= EWD_TOL);
+                            let kept_s = f64::from((si * sj).abs() >= EWD_TOL);
+                            let wq = kept_q * qij;
+                            let wr = kept_s * (qi * rj + ri * qj)
+                                + (kept_s - kept_q) * qij
+                                + (kept_s - kept_r) * (ri * rj);
+                            if kept_q == 0.0 || kept_r == 0.0 || kept_s == 0.0 {
+                                any_screened_diff = true;
+                            }
+                            let idx = local_ish * nsh_j + local_jsh;
+                            w_quad_buf[idx] = wq;
+                            w_ref_buf[idx] = wr;
+                            w_atom_actual[0] += wq;
+                            w_atom_actual[1] += wr;
+                        }
+                    }
+
+                    // Exact reciprocal correction only if EWD_TOL screening dropped a shell pair or nimg == 0.
+                    if any_screened_diff {
+                        let w_factored = [
+                            q_atom[iat] * q_atom[jat],
+                            q_atom[iat] * r_atom[jat] + r_atom[iat] * q_atom[jat],
+                        ];
+                        let delta_w = if nimg == 0 {
+                            [-w_factored[0], -w_factored[1]]
+                        } else {
+                            [
+                                w_atom_actual[0] - w_factored[0],
+                                w_atom_actual[1] - w_factored[1],
+                            ]
+                        };
+                        if delta_w[0] != 0.0 || delta_w[1] != 0.0 {
+                            let vec0 = [
+                                positions[iat][0] - positions[jat][0],
+                                positions[iat][1] - positions[jat][1],
+                                positions[iat][2] - positions[jat][2],
+                            ];
+                            let (dgr, dsr) = damat_rec_3d(vec0, volume, alpha, &geometry.rtrans);
+                            for k in 0..2 {
+                                let dw = delta_w[k];
+                                if dw != 0.0 {
+                                    for ic in 0..3 {
+                                        part.gradient[k][iat][ic] += dw * dgr[ic];
+                                        part.gradient[k][jat][ic] -= dw * dgr[ic];
+                                        for jc in 0..3 {
+                                            part.sigma[k][ic][jc] += dw * dsr[ic][jc];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if nimg == 0 {
+                        continue;
+                    }
+                    let wsw = 1.0 / nimg as f64;
+                    let mut pair_dg = [[0.0_f64; 3]; 2];
+                    let mut pair_ds = [[[0.0_f64; 3]; 3]; 2];
+
+                    for img in 0..nimg {
+                        let tr = ws.tridx[[img, iat, jat]];
+                        let rij = [
+                            positions[iat][0] - positions[jat][0] - ws.trans[[0, tr]],
+                            positions[iat][1] - positions[jat][1] - ws.trans[[1, tr]],
+                            positions[iat][2] - positions[jat][2] - ws.trans[[2, tr]],
+                        ];
+
+                        short_images.clear();
+                        let mut base_dg = [0.0_f64; 3];
+                        let mut base_ds = [[0.0_f64; 3]; 3];
+                        for &t in &dtrans_vecs {
+                            let vec = [rij[0] + t[0], rij[1] + t[1], rij[2] + t[2]];
+                            let r2 = dot3(vec, vec);
+                            if r2 < EWD_TOL * EWD_TOL {
+                                continue;
+                            }
+                            let r1 = r2.sqrt();
+                            let inv_r = 1.0 / r1;
+                            let inv_r2 = inv_r * inv_r;
+                            let inv_r3 = inv_r2 * inv_r;
+                            let atmp = -2.0 * alpha * (-r2 * alpha2).exp() / (sqrtpi * r2)
+                                + libm::erf(r1 * alpha) * inv_r3;
+                            let fcut = fsmooth(r1, rcut);
+                            let dcut = dsmooth(r1, rcut);
+                            if fcut == 0.0 && dcut == 0.0 {
+                                let coeff = atmp - inv_r3;
+                                for ic in 0..3 {
+                                    let gic = coeff * vec[ic];
+                                    base_dg[ic] += gic;
+                                    for jc in 0..3 {
+                                        base_ds[ic][jc] += gic * vec[jc];
+                                    }
+                                }
+                            } else {
+                                short_images.push(ShortImage {
+                                    vec,
+                                    r: r1,
+                                    inv_r2,
+                                    inv_r3,
+                                    fcut,
+                                    dcut,
+                                    atmp,
+                                    radial: radial.at_distance(r1),
+                                });
+                            }
+                        }
+
+                        for k in 0..2 {
+                            let wa = wsw * w_atom_actual[k];
+                            if wa != 0.0 {
+                                for ic in 0..3 {
+                                    pair_dg[k][ic] += wa * base_dg[ic];
+                                    for jc in 0..3 {
+                                        pair_ds[k][ic][jc] += wa * base_ds[ic][jc];
+                                    }
+                                }
+                            }
+                        }
+
+                        if !short_images.is_empty() {
+                            for short in &short_images {
+                                let mut coeff = [0.0_f64; 2];
+                                for local_ish in 0..nsh_i {
+                                    let ish = ii + local_ish;
+                                    let (qi, ri, ui) = (charges[ish], reference[ish], hardness[ish]);
+                                    let gam_row = &gam_block[local_ish * nsh_j..local_ish * nsh_j + nsh_j];
+                                    for local_jsh in 0..nsh_j {
+                                        let jsh = jj + local_jsh;
+                                        let idx = local_ish * nsh_j + local_jsh;
+                                        let wq = w_quad_buf[idx];
+                                        let wr = w_ref_buf[idx];
+                                        let (qj, rj, uj) = (charges[jsh], reference[jsh], hardness[jsh]);
+                                        let hw_quad = qi * qj;
+                                        let hw_ref = qi * rj + ri * qj;
+                                        if wq == 0.0 && wr == 0.0 && hw_quad == 0.0 && hw_ref == 0.0 {
+                                            continue;
+                                        }
+                                        let (ko, d_r, d_gamma) =
+                                            short.radial.eval_value_and_derivatives(gam_row[local_jsh]);
+                                        let gtmp = d_r * short.fcut
+                                            - (1.0 - short.fcut) * short.inv_r3
+                                            + short.dcut * (ko * short.r - 1.0) * short.inv_r2;
+                                        let c = gtmp + short.atmp;
+                                        coeff[0] += wq * c;
+                                        coeff[1] += wr * c;
+
+                                        let d_a_dgamma = wsw * short.fcut * d_gamma;
+                                        if d_a_dgamma != 0.0 {
+                                            let dgam_di = mean_derivative(ui, uj);
+                                            let dgam_dj = mean_derivative(uj, ui);
+                                            part.hardness[0][ish] += hw_quad * d_a_dgamma * dgam_di;
+                                            part.hardness[0][jsh] += hw_quad * d_a_dgamma * dgam_dj;
+                                            part.hardness[1][ish] += hw_ref * d_a_dgamma * dgam_di;
+                                            part.hardness[1][jsh] += hw_ref * d_a_dgamma * dgam_dj;
+                                        }
+                                    }
+                                }
+                                for k in 0..2 {
+                                    let ck = wsw * coeff[k];
+                                    if ck != 0.0 {
+                                        for ic in 0..3 {
+                                            let gic = ck * short.vec[ic];
+                                            pair_dg[k][ic] += gic;
+                                            for jc in 0..3 {
+                                                pair_ds[k][ic][jc] += gic * short.vec[jc];
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    for k in 0..2 {
+                        for ic in 0..3 {
+                            part.gradient[k][iat][ic] += pair_dg[k][ic];
+                            part.gradient[k][jat][ic] -= pair_dg[k][ic];
+                            for jc in 0..3 {
+                                part.sigma[k][ic][jc] += pair_ds[k][ic][jc];
+                            }
+                        }
+                    }
+                }
+
+                // Same-atom block (iat == jat): strain from translated self-images + onsite/self hardness adjoints.
+                let zj = blocks.column_type(structure, iat);
+                blocks.load(zi, zj, nsh_i, nsh_i, &mut gam_block);
+                let nimg_ii = ws.nimg[[iat, iat]];
+                let mut w_atom_actual = [0.0_f64; 2];
+                let mut any_screened_diff = nimg_ii == 0;
+                for local_ish in 0..nsh_i {
+                    let ish = ii + local_ish;
+                    let (qi, ri, si) = (charges[ish], reference[ish], summed[ish]);
+                    for local_jsh in 0..=local_ish {
+                        let jsh = ii + local_jsh;
+                        let (qj, rj, sj) = (charges[jsh], reference[jsh], summed[jsh]);
+                        let diag = ish == jsh;
+                        let qij = qi * qj;
+                        let kept_q = f64::from(if diag { qi.abs() } else { qij.abs() } >= EWD_TOL);
+                        let kept_r =
+                            f64::from(if diag { ri.abs() } else { (ri * rj).abs() } >= EWD_TOL);
+                        let kept_s =
+                            f64::from(if diag { si.abs() } else { (si * sj).abs() } >= EWD_TOL);
+                        let scale = if diag { 0.5 } else { 1.0 };
+                        let wq = scale * kept_q * qij;
+                        let wr = scale
+                            * (kept_s * (qi * rj + ri * qj)
+                                + (kept_s - kept_q) * qij
+                                + (kept_s - kept_r) * (ri * rj));
+                        if kept_q == 0.0 || kept_r == 0.0 || kept_s == 0.0 {
+                            any_screened_diff = true;
+                        }
+                        let idx = local_ish * nsh_i + local_jsh;
+                        w_quad_buf[idx] = wq;
+                        w_ref_buf[idx] = wr;
+                        w_atom_actual[0] += wq;
+                        w_atom_actual[1] += wr;
+                    }
+                }
+
+                if any_screened_diff {
+                    let w_factored = [0.5 * q_atom[iat] * q_atom[iat], q_atom[iat] * r_atom[iat]];
+                    let delta_w = if nimg_ii == 0 {
+                        [-w_factored[0], -w_factored[1]]
+                    } else {
+                        [
+                            w_atom_actual[0] - w_factored[0],
+                            w_atom_actual[1] - w_factored[1],
+                        ]
+                    };
+                    if delta_w[0] != 0.0 || delta_w[1] != 0.0 {
+                        let (_dgr, dsr) = damat_rec_3d([0.0; 3], volume, alpha, &geometry.rtrans);
+                        for k in 0..2 {
+                            let dw = delta_w[k];
+                            if dw != 0.0 {
+                                for ic in 0..3 {
+                                    for jc in 0..3 {
+                                        part.sigma[k][ic][jc] += dw * dsr[ic][jc];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Onsite hardness contribution (+1 for TB2 when nimg_ii > 0; TB1 offsite subtracts 1).
+                if nimg_ii > 0 {
+                    for local_ish in 0..nsh_i {
+                        let ish = ii + local_ish;
+                        let ui = hardness[ish];
+                        for local_jsh in 0..=local_ish {
+                            let jsh = ii + local_jsh;
+                            let uj = hardness[jsh];
+                            let hw_quad = if ish == jsh {
+                                0.5 * charges[ish] * charges[ish]
+                            } else {
+                                charges[ish] * charges[jsh]
+                            };
+                            part.hardness[0][ish] += hw_quad * mean_derivative(ui, uj);
+                            part.hardness[0][jsh] += hw_quad * mean_derivative(uj, ui);
+                        }
+                    }
+                } else {
+                    for local_ish in 0..nsh_i {
+                        let ish = ii + local_ish;
+                        let ui = hardness[ish];
+                        for local_jsh in 0..=local_ish {
+                            let jsh = ii + local_jsh;
+                            let uj = hardness[jsh];
+                            let hw_ref = if ish == jsh {
+                                charges[ish] * reference[ish]
+                            } else {
+                                charges[ish] * reference[jsh] + charges[jsh] * reference[ish]
+                            };
+                            part.hardness[1][ish] -= hw_ref * mean_derivative(ui, uj);
+                            part.hardness[1][jsh] -= hw_ref * mean_derivative(uj, ui);
+                        }
+                    }
+                    continue;
+                }
+
+                let wsw = 1.0 / nimg_ii as f64;
+                for img in 0..nimg_ii {
+                    let tr = ws.tridx[[img, iat, iat]];
+                    let rij = [ws.trans[[0, tr]], ws.trans[[1, tr]], ws.trans[[2, tr]]];
+                    short_images.clear();
+                    let mut base_ds = [[0.0_f64; 3]; 3];
+                    for &t in &dtrans_vecs {
+                        let vec = [rij[0] + t[0], rij[1] + t[1], rij[2] + t[2]];
+                        let r2 = dot3(vec, vec);
+                        if r2 < EWD_TOL * EWD_TOL {
+                            continue;
+                        }
+                        let r1 = r2.sqrt();
+                        let inv_r = 1.0 / r1;
+                        let inv_r2 = inv_r * inv_r;
+                        let inv_r3 = inv_r2 * inv_r;
+                        let atmp = -2.0 * alpha * (-r2 * alpha2).exp() / (sqrtpi * r2)
+                            + libm::erf(r1 * alpha) * inv_r3;
+                        let fcut = fsmooth(r1, rcut);
+                        let dcut = dsmooth(r1, rcut);
+                        if fcut == 0.0 && dcut == 0.0 {
+                            let coeff = atmp - inv_r3;
+                            for ic in 0..3 {
+                                let gic = coeff * vec[ic];
+                                for jc in 0..3 {
+                                    base_ds[ic][jc] += gic * vec[jc];
+                                }
+                            }
+                        } else {
+                            short_images.push(ShortImage {
+                                vec,
+                                r: r1,
+                                inv_r2,
+                                inv_r3,
+                                fcut,
+                                dcut,
+                                atmp,
+                                radial: radial.at_distance(r1),
+                            });
+                        }
+                    }
+
+                    for k in 0..2 {
+                        let wa = wsw * w_atom_actual[k];
+                        if wa != 0.0 {
+                            for ic in 0..3 {
+                                for jc in 0..3 {
+                                    part.sigma[k][ic][jc] += wa * base_ds[ic][jc];
+                                }
+                            }
+                        }
+                    }
+
+                    if !short_images.is_empty() {
+                        for short in &short_images {
+                            let mut coeff = [0.0_f64; 2];
+                            for local_ish in 0..nsh_i {
+                                let ish = ii + local_ish;
+                                let (qi, ri, ui) = (charges[ish], reference[ish], hardness[ish]);
+                                let gam_row = &gam_block[local_ish * nsh_i..local_ish * nsh_i + nsh_i];
+                                for local_jsh in 0..=local_ish {
+                                    let jsh = ii + local_jsh;
+                                    let idx = local_ish * nsh_i + local_jsh;
+                                    let wq = w_quad_buf[idx];
+                                    let wr = w_ref_buf[idx];
+                                    let (qj, rj, uj) = (charges[jsh], reference[jsh], hardness[jsh]);
+                                    let hw_quad = if ish == jsh { 0.5 * qi * qi } else { qi * qj };
+                                    let hw_ref = if ish == jsh { qi * ri } else { qi * rj + ri * qj };
+                                    if wq == 0.0 && wr == 0.0 && hw_quad == 0.0 && hw_ref == 0.0 {
+                                        continue;
+                                    }
+                                    let (ko, d_r, d_gamma) =
+                                        short.radial.eval_value_and_derivatives(gam_row[local_jsh]);
+                                    let gtmp = d_r * short.fcut
+                                        - (1.0 - short.fcut) * short.inv_r3
+                                        + short.dcut * (ko * short.r - 1.0) * short.inv_r2;
+                                    let c = gtmp + short.atmp;
+                                    coeff[0] += wq * c;
+                                    coeff[1] += wr * c;
+
+                                    let d_a_dgamma = wsw * short.fcut * d_gamma;
+                                    if d_a_dgamma != 0.0 {
+                                        let dgam_di = mean_derivative(ui, uj);
+                                        let dgam_dj = mean_derivative(uj, ui);
+                                        part.hardness[0][ish] += hw_quad * d_a_dgamma * dgam_di;
+                                        part.hardness[0][jsh] += hw_quad * d_a_dgamma * dgam_dj;
+                                        part.hardness[1][ish] += hw_ref * d_a_dgamma * dgam_di;
+                                        part.hardness[1][jsh] += hw_ref * d_a_dgamma * dgam_dj;
+                                    }
+                                }
+                            }
+                            for k in 0..2 {
+                                let ck = wsw * coeff[k];
+                                if ck != 0.0 {
+                                    for ic in 0..3 {
+                                        let gic = ck * short.vec[ic];
+                                        for jc in 0..3 {
+                                            part.sigma[k][ic][jc] += gic * short.vec[jc];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            part
+        });
+
+        for part in partials {
+            for k in 0..2 {
+                for (atom, row) in part.gradient[k].iter().enumerate() {
+                    for ic in 0..3 {
+                        gradient[k][[atom, ic]] += row[ic];
+                    }
+                }
+                for ic in 0..3 {
+                    for jc in 0..3 {
+                        sigma[k][ic][jc] += part.sigma[k][ic][jc];
+                    }
+                }
+                for (dst, src) in hardness_adjoint[k].iter_mut().zip(&part.hardness[k]) {
+                    *dst += *src;
+                }
+            }
+        }
+
+        let [quadratic_gradient, reference_gradient] = gradient;
+        let [quadratic_hardness, reference_hardness] = hardness_adjoint;
+        let to_array = |m: [[f64; 3]; 3]| Array2::from_shape_fn((3, 3), |(i, j)| m[i][j]);
+        Ok(FiniteShellKernelDerivatives {
+            quadratic_gradient,
+            quadratic_sigma: to_array(sigma[0]),
+            quadratic_hardness,
+            reference_gradient,
+            reference_sigma: to_array(sigma[1]),
+            reference_hardness,
+        })
+    }
+
     /// Derivative of every shell-kernel matrix element with respect to its
     /// pair Hubbard average `gamma`.
     ///
@@ -2011,112 +2687,202 @@ fn build_amat_3d<'a>(
             "periodic shell Coulomb lattice has zero volume".to_string(),
         ));
     }
+    let nat = structure.natoms;
     let alpha = geometry.alpha;
-    let dtrans = &geometry.dtrans;
-    let rtrans = &geometry.rtrans;
+    let alpha2 = alpha * alpha;
     let ws = &geometry.ws;
-
-    let mut amat = Array2::zeros((basis.nsh, basis.nsh));
     let sqrtpi = PI.sqrt();
     let gexp = model.charge.gexp;
     let rcut = model.charge.rcut;
+    let positions: Vec<[f64; 3]> = structure
+        .positions
+        .iter()
+        .map(|p| [p.x, p.y, p.z])
+        .collect();
 
-    for iat in 0..structure.natoms {
-        let ii = basis.ish_at[iat];
-        let nsh_i = basis.nsh_at[iat];
+    // 1. O(N_at * N_G) trig + 1 DGEMM for atom-pair reciprocal Ewald matrix:
+    //    rec_atom[[i, j]] = sum_{G != 0} expk(G) * cos((r_i - r_j) . G)
+    let fac = 4.0 * PI / volume;
+    let g_terms: Vec<([f64; 3], f64)> = (0..geometry.rtrans.ncols())
+        .filter_map(|itr| {
+            let g = [
+                geometry.rtrans[[0, itr]],
+                geometry.rtrans[[1, itr]],
+                geometry.rtrans[[2, itr]],
+            ];
+            let g2 = dot3(g, g);
+            (g2 >= EWD_TOL).then(|| {
+                let expk = fac * (-0.25 * g2 / alpha2).exp() / g2;
+                (g, expk)
+            })
+        })
+        .collect();
 
-        for jat in 0..iat {
-            let jj = basis.ish_at[jat];
-            let nsh_j = basis.nsh_at[jat];
-            let nimg = ws.nimg[[iat, jat]];
-            if nimg == 0 {
-                continue;
-            }
-            let wsw = 1.0 / nimg as f64;
+    let mut rec_atom = Array2::<f64>::zeros((nat, nat));
+    let mut rec_self_sum = 0.0;
+    if !g_terms.is_empty() && nat > 0 {
+        let ng = g_terms.len();
+        rec_self_sum = g_terms.iter().map(|&(_, expk)| expk).sum();
+        let mut cs = Array2::<f64>::zeros((nat, 2 * ng));
+        let sqrt_expk: Vec<f64> = g_terms.iter().map(|&(_, expk)| expk.sqrt()).collect();
+        crate::parallel::fill_rows::<()>(
+            &mut cs,
+            2_048,
+            |iat, row| {
+                let pos = positions[iat];
+                let (cos_slice, sin_slice) = row.split_at_mut(ng);
+                for k in 0..ng {
+                    let (s, c) = dot3(pos, g_terms[k].0).sin_cos();
+                    let w = sqrt_expk[k];
+                    cos_slice[k] = c * w;
+                    sin_slice[k] = s * w;
+                }
+                Ok(())
+            },
+        )
+        .ok();
+        let cs_t = cs.t();
+        algebra::blas::gemm_into(cs.view(), cs_t, rec_atom.view_mut())
+            .map_err(|err| Error::InvalidInput(format!("reciprocal Ewald GEMM failed: {err}")))?;
+    }
+    let rec_self = rec_self_sum - 2.0 * alpha / sqrtpi;
 
-            for img in 0..nimg {
-                let tr = ws.tridx[[img, iat, jat]];
-                let vec = [
-                    structure.positions[iat].x - structure.positions[jat].x - ws.trans[[0, tr]],
-                    structure.positions[iat].y - structure.positions[jat].y - ws.trans[[1, tr]],
-                    structure.positions[iat].z - structure.positions[jat].z - ws.trans[[2, tr]],
-                ];
+    // 2. Parallel direct-space assembly with atom-pair hoisting and short-range screening.
+    let dtrans_vecs: Vec<[f64; 3]> = (0..geometry.dtrans.ncols())
+        .map(|itr| [
+            geometry.dtrans[[0, itr]],
+            geometry.dtrans[[1, itr]],
+            geometry.dtrans[[2, itr]],
+        ])
+        .collect();
+    let radial = EffectiveCoulombRadialKernel::new(gexp, model.charge.hubbard_screening);
+    let blocks = ShellHubbardBlocks::new(hubbard, atom_types);
 
-                let rtmp = amat_rec_3d(vec, volume, alpha, rtrans);
+    let mut amat = Array2::zeros((basis.nsh, basis.nsh));
+    let row_work: Vec<usize> = (0..nat)
+        .map(|i| {
+            let nsh_i = basis.nsh_at[i];
+            let pairs: usize = (0..=i).map(|j| nsh_i * basis.nsh_at[j]).sum();
+            pairs.max(1)
+        })
+        .collect();
+    let total_work: usize = row_work.iter().sum();
+    let chunks = balanced_ranges(&row_work, 64);
+    let workers = thread_count(chunks.len(), total_work * dtrans_vecs.len().max(1), 1 << 12);
+
+    let chunk_rows: Vec<(usize, Array2<f64>)> =
+        crate::parallel::map_dynamic(chunks, workers, |_, range| {
+            let sh_start = basis.ish_at[range.start];
+            let sh_end = basis.ish_at[range.end - 1] + basis.nsh_at[range.end - 1];
+            let mut local_amat = Array2::<f64>::zeros((sh_end - sh_start, basis.nsh));
+            let mut gam_block = vec![0.0_f64; blocks.block_capacity(basis)];
+            let mut short_images: Vec<(f64, EffectiveCoulombRadialAtDistance)> =
+                Vec::with_capacity(64);
+
+            for iat in range {
+                let ii = basis.ish_at[iat];
+                let nsh_i = basis.nsh_at[iat];
+                let zi = blocks.row_type(structure, iat);
+
+                for jat in 0..iat {
+                    let nimg = ws.nimg[[iat, jat]];
+                    if nimg == 0 {
+                        continue;
+                    }
+                    let jj = basis.ish_at[jat];
+                    let nsh_j = basis.nsh_at[jat];
+                    let zj = blocks.column_type(structure, jat);
+                    blocks.load(zi, zj, nsh_i, nsh_j, &mut gam_block);
+                    let wsw = 1.0 / nimg as f64;
+                    let rtmp = rec_atom[[iat, jat]];
+
+                    let mut base_sum = 0.0;
+                    short_images.clear();
+                    for img in 0..nimg {
+                        let tr = ws.tridx[[img, iat, jat]];
+                        let rij = [
+                            positions[iat][0] - positions[jat][0] - ws.trans[[0, tr]],
+                            positions[iat][1] - positions[jat][1] - ws.trans[[1, tr]],
+                            positions[iat][2] - positions[jat][2] - ws.trans[[2, tr]],
+                        ];
+                        for &t in &dtrans_vecs {
+                            let vec = [rij[0] + t[0], rij[1] + t[1], rij[2] + t[2]];
+                            let r2 = dot3(vec, vec);
+                            if r2 < EWD_TOL * EWD_TOL {
+                                continue;
+                            }
+                            let r = r2.sqrt();
+                            let fcut = fsmooth(r, rcut);
+                            base_sum += ((1.0 - fcut) - libm::erf(alpha * r)) / r;
+                            if fcut > 0.0 {
+                                short_images.push((fcut, radial.at_distance(r)));
+                            }
+                        }
+                    }
+                    let base_val = base_sum * wsw + rtmp;
+                    for local_ish in 0..nsh_i {
+                        let row_idx = ii - sh_start + local_ish;
+                        let gam_row = &gam_block[local_ish * nsh_j..local_ish * nsh_j + nsh_j];
+                        for local_jsh in 0..nsh_j {
+                            let gam = gam_row[local_jsh];
+                            let mut short_sum = 0.0;
+                            for &(fcut, ref rad) in &short_images {
+                                short_sum += fcut * rad.eval_value(gam);
+                            }
+                            local_amat[[row_idx, jj + local_jsh]] = base_val + short_sum * wsw;
+                        }
+                    }
+                }
+
+                let nimg_ii = ws.nimg[[iat, iat]];
+                if nimg_ii == 0 {
+                    continue;
+                }
+                let zj = blocks.column_type(structure, iat);
+                blocks.load(zi, zj, nsh_i, nsh_i, &mut gam_block);
+                let wsw = 1.0 / nimg_ii as f64;
+                let mut base_sum = 0.0;
+                short_images.clear();
+                for img in 0..nimg_ii {
+                    let tr = ws.tridx[[img, iat, iat]];
+                    let rij = [ws.trans[[0, tr]], ws.trans[[1, tr]], ws.trans[[2, tr]]];
+                    for &t in &dtrans_vecs {
+                        let vec = [rij[0] + t[0], rij[1] + t[1], rij[2] + t[2]];
+                        let r2 = dot3(vec, vec);
+                        if r2 < EWD_TOL * EWD_TOL {
+                            continue;
+                        }
+                        let r = r2.sqrt();
+                        let fcut = fsmooth(r, rcut);
+                        base_sum += ((1.0 - fcut) - libm::erf(alpha * r)) / r;
+                        if fcut > 0.0 {
+                            short_images.push((fcut, radial.at_distance(r)));
+                        }
+                    }
+                }
+                let base_val = base_sum * wsw + rec_self;
                 for local_ish in 0..nsh_i {
-                    let ish = ii + local_ish;
-                    for local_jsh in 0..nsh_j {
-                        let jsh = jj + local_jsh;
-                        let gam = shell_pair_hubbard(
-                            hubbard, atom_types, basis, structure, iat, jat, local_ish, local_jsh,
-                        );
-                        let dtmp = amat_dir_3d(
-                            vec,
-                            gam,
-                            gexp,
-                            model.charge.hubbard_screening,
-                            rcut,
-                            alpha,
-                            dtrans,
-                        );
-                        let aval = (dtmp + rtmp) * wsw;
-                        amat[[jsh, ish]] += aval;
-                        amat[[ish, jsh]] += aval;
+                    let row_idx = ii - sh_start + local_ish;
+                    let gam_row = &gam_block[local_ish * nsh_i..local_ish * nsh_i + nsh_i];
+                    for local_jsh in 0..=local_ish {
+                        let gam = gam_row[local_jsh];
+                        let mut short_sum = 0.0;
+                        for &(fcut, ref rad) in &short_images {
+                            short_sum += fcut * rad.eval_value(gam);
+                        }
+                        local_amat[[row_idx, ii + local_jsh]] = base_val + gam + short_sum * wsw;
                     }
                 }
             }
-        }
+            (sh_start, local_amat)
+        });
 
-        let nimg_ii = ws.nimg[[iat, iat]];
-        if nimg_ii == 0 {
-            continue;
-        }
-        let wsw = 1.0 / nimg_ii as f64;
-
-        for img in 0..nimg_ii {
-            let tr = ws.tridx[[img, iat, iat]];
-            let vec = [ws.trans[[0, tr]], ws.trans[[1, tr]], ws.trans[[2, tr]]];
-            let rtmp = amat_rec_3d(vec, volume, alpha, rtrans) - 2.0 * alpha / sqrtpi;
-
-            for local_ish in 0..nsh_i {
-                let ish = ii + local_ish;
-
-                for local_jsh in 0..local_ish {
-                    let jsh = ii + local_jsh;
-                    let gam = shell_pair_hubbard(
-                        hubbard, atom_types, basis, structure, iat, iat, local_ish, local_jsh,
-                    );
-                    let dtmp = amat_dir_3d(
-                        vec,
-                        gam,
-                        gexp,
-                        model.charge.hubbard_screening,
-                        rcut,
-                        alpha,
-                        dtrans,
-                    );
-                    let aval = (dtmp + rtmp + gam) * wsw;
-                    amat[[jsh, ish]] += aval;
-                    amat[[ish, jsh]] += aval;
-                }
-
-                let gam = shell_pair_hubbard(
-                    hubbard, atom_types, basis, structure, iat, iat, local_ish, local_ish,
-                );
-                let dtmp = amat_dir_3d(
-                    vec,
-                    gam,
-                    gexp,
-                    model.charge.hubbard_screening,
-                    rcut,
-                    alpha,
-                    dtrans,
-                );
-                let aval = (dtmp + rtmp + gam) * wsw;
-                amat[[ish, ish]] += aval;
-            }
-        }
+    for (sh_start, local_amat) in chunk_rows {
+        let nrows = local_amat.nrows();
+        amat.slice_mut(s![sh_start..sh_start + nrows, ..])
+            .assign(&local_amat);
     }
+    crate::parallel::reflect_lower_to_upper(&mut amat);
 
     Ok(amat)
 }
@@ -2558,6 +3324,35 @@ impl EffectiveCoulombRadialAtDistance {
         self.eval_with_gamma_derivative(gam).0
     }
 
+    #[inline]
+    fn eval_value(&self, gam: f64) -> f64 {
+        let gam = gam.max(1.0e-12);
+        let screened_inverse = gam.powf(-self.gexp) * self.screen_exp;
+        let kernel = 1.0 / (self.r_pow_gexp + screened_inverse);
+        match self.form {
+            GexpForm::Linear => kernel,
+            _ => kernel.powf(self.inv_gexp),
+        }
+    }
+
+    #[inline]
+    fn eval_value_and_derivatives(&self, gam: f64) -> (f64, f64, f64) {
+        let gam = gam.max(1.0e-12);
+        let screened_inverse = gam.powf(-self.gexp) * self.screen_exp;
+        let denom = self.r_pow_gexp + screened_inverse;
+        let kernel = 1.0 / denom;
+        let ko = match self.form {
+            GexpForm::Linear => kernel,
+            _ => kernel.powf(self.inv_gexp),
+        };
+        let kernel_ko = kernel * ko;
+        (
+            ko,
+            -((self.r_pow_gexp_minus_one - self.screening * screened_inverse) / self.r) * kernel_ko,
+            kernel_ko * screened_inverse / gam,
+        )
+    }
+
     /// Radial derivative over `r` and Hubbard-average derivative `dA/dgamma`
     /// of one kernel element. With `s = gamma^-g exp(-g k r)` and
     /// `D = r^g + s`, `dA/dgamma = D^(-1/g - 1) s / gamma`, which reuses the
@@ -2633,38 +3428,6 @@ fn fsmooth(r: f64, rcut: f64) -> f64 {
         let x = (r - (rcut - OFFSET)) / OFFSET;
         -6.0 * x.powi(5) + 15.0 * x.powi(4) - 10.0 * x.powi(3) + 1.0
     }
-}
-
-fn amat_dir_3d(
-    rij: [f64; 3],
-    gam: f64,
-    gexp: f64,
-    hubbard_screening: Option<f64>,
-    rcut: f64,
-    alpha: f64,
-    trans: &Array2<f64>,
-) -> f64 {
-    let mut value = 0.0;
-    let gam_eff = gam.max(1.0e-12);
-
-    for itr in 0..trans.ncols() {
-        let vec = [
-            rij[0] + trans[[0, itr]],
-            rij[1] + trans[[1, itr]],
-            rij[2] + trans[[2, itr]],
-        ];
-        let r = norm3(vec);
-        if r < EWD_TOL {
-            continue;
-        }
-
-        let fcut = fsmooth(r, rcut);
-        let ko = effective_coulomb_kernel(r, gam_eff, gexp, hubbard_screening);
-        let tmp = fcut * ko + (1.0 - fcut) / r - libm::erf(alpha * r) / r;
-        value += tmp;
-    }
-
-    value
 }
 
 fn amat_dir_gamma_derivative_3d(
@@ -2746,30 +3509,6 @@ fn damat_dir_3d(
     }
 
     (dg, ds)
-}
-
-fn amat_rec_3d(rij: [f64; 3], volume: f64, alpha: f64, trans: &Array2<f64>) -> f64 {
-    let mut value = 0.0;
-    if volume <= EWD_TOL || alpha <= 0.0 {
-        return value;
-    }
-
-    let fac = 4.0 * PI / volume;
-    let alpha2 = alpha * alpha;
-
-    for itr in 0..trans.ncols() {
-        let g = [trans[[0, itr]], trans[[1, itr]], trans[[2, itr]]];
-        let g2 = dot3(g, g);
-        if g2 < EWD_TOL {
-            continue;
-        }
-
-        let gv = dot3(rij, g);
-        let expk = fac * (-0.25 * g2 / alpha2).exp() / g2;
-        value += gv.cos() * expk;
-    }
-
-    value
 }
 
 fn damat_rec_3d(

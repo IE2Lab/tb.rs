@@ -419,7 +419,6 @@ enum MultipoleTarget<'a> {
         nsh: usize,
         blocks: &'a mut [Option<Vec<Real>>],
     },
-    None,
 }
 
 impl MultipoleTarget<'_> {
@@ -464,7 +463,6 @@ impl MultipoleTarget<'_> {
                     buf[(3 + dim) * block_len + offset] += q[dim];
                 }
             }
-            Self::None => {}
         }
     }
 }
@@ -488,7 +486,6 @@ enum OwnerTarget {
         nsh: usize,
         blocks: *mut Option<Vec<Real>>,
     },
-    None,
 }
 
 // SAFETY: the pointers are only dereferenced by `assign_owner_direction`,
@@ -521,7 +518,6 @@ impl OwnerOutputs {
                     blocks: blocks.as_mut_ptr(),
                 }
             }
-            MultipoleTarget::None => OwnerTarget::None,
         };
         Self {
             nao,
@@ -675,7 +671,6 @@ unsafe fn add_onsite_shell_pair(
                     }
                 }
             }
-            OwnerTarget::None => {}
         }
     };
     for iao in 0..ncols {
@@ -736,13 +731,8 @@ where
     let parallel_workers = parallel_workers.max(1);
 
     let nao = basis.nao();
-    let store_overlap =
-        !matches!(target, MultipoleTarget::None) || local_centered_vector_field.is_some();
-    let mut overlap = if store_overlap {
-        Array2::zeros((nao, nao))
-    } else {
-        Array2::zeros((0, 0))
-    };
+    let store_overlap = true;
+    let mut overlap = Array2::zeros((nao, nao));
     if let Some(field) = local_centered_vector_field {
         if field.dim() != (structure.natoms, 3) {
             return Err(MctcError::InvalidInput(format!(
@@ -1584,9 +1574,215 @@ pub(crate) fn compute_multipole_fused_local_centered_vector_field_adjoint(
     lattice: Option<&Lattice>,
     density: ArrayView2<'_, Real>,
 ) -> mctc::env::Result<Array2<Real>> {
-    let (_, _, adjoint) =
-        compute_multipole_fused_into_target(basis, structure, lattice, MultipoleTarget::None, None, Some(density), 1, |_, _, _, _, _, _, _, _| {})?;
-    Ok(adjoint.expect("local-centered vector adjoint requested from fused traversal"))
+    use mctc::lattice::get_lattice_points_cutoff;
+
+    BasisAdapter::validate_for_structure(basis, structure)?;
+    let nao = basis.nao();
+    let nat = structure.natoms;
+    if density.dim() != (nao, nao) {
+        return Err(MctcError::InvalidInput(format!(
+            "local-centered vector adjoint density expected ({nao}, {nao}), got {:?}",
+            density.dim()
+        )));
+    }
+    if !density.iter().all(|value| value.is_finite()) {
+        return Err(MctcError::InvalidInput(
+            "local-centered vector adjoint density contains non-finite values".to_string(),
+        ));
+    }
+
+    let translations = if let Some(lat) = lattice {
+        let periodic_flags = match structure.periodic {
+            mctc::io::PeriodicBoundary::None => [false, false, false],
+            mctc::io::PeriodicBoundary::Chain => [true, false, false],
+            mctc::io::PeriodicBoundary::Slab => [true, true, false],
+            mctc::io::PeriodicBoundary::Bulk => [true, true, true],
+        };
+        if periodic_flags.iter().any(|&p| p) {
+            let lat_array = ndarray::Array2::from_shape_vec(
+                (3, 3),
+                vec![
+                    lat.vectors[(0, 0)],
+                    lat.vectors[(0, 1)],
+                    lat.vectors[(0, 2)],
+                    lat.vectors[(1, 0)],
+                    lat.vectors[(1, 1)],
+                    lat.vectors[(1, 2)],
+                    lat.vectors[(2, 0)],
+                    lat.vectors[(2, 1)],
+                    lat.vectors[(2, 2)],
+                ],
+            )
+            .map_err(|e| MctcError::InvalidInput(format!("invalid lattice shape: {e}")))?;
+            let trans = get_lattice_points_cutoff(
+                &periodic_flags,
+                lat_array.view(),
+                basis.realspace_cutoff(None),
+            )?;
+            let mut out = Vec::with_capacity(trans.ncols());
+            for i in 0..trans.ncols() {
+                out.push([trans[[0, i]], trans[[1, i]], trans[[2, i]]]);
+            }
+            out
+        } else {
+            vec![[0.0, 0.0, 0.0]]
+        }
+    } else {
+        vec![[0.0, 0.0, 0.0]]
+    };
+
+    let cutoff = basis.realspace_cutoff(None);
+    let intcut = basis.intcut;
+    let mut translations_arr = Array2::zeros((3, translations.len().max(1)));
+    for (itr, tr) in translations.iter().enumerate() {
+        translations_arr[[0, itr]] = tr[0];
+        translations_arr[[1, itr]] = tr[1];
+        translations_arr[[2, itr]] = tr[2];
+    }
+    let adjacency = AdjacencyList::from_structure_with_cartesian_translations(
+        structure,
+        &translations_arr,
+        cutoff,
+        false,
+    );
+    let ntypes = basis.nsh_id.len();
+    let row_work: Vec<usize> = (0..nat)
+        .map(|iat| {
+            let count = adjacency.inl()[iat + 1] - adjacency.inl()[iat];
+            (count * basis.nsh_at[iat]).max(1)
+        })
+        .collect();
+    let total_work: usize = row_work.iter().sum();
+    let chunks = crate::parallel::balanced_ranges(&row_work, 64);
+    let workers = crate::parallel::thread_count(chunks.len(), total_work, 32);
+
+    let parts: Vec<Vec<[Real; 3]>> = crate::parallel::map_dynamic(chunks, workers, |_, range| {
+        let mut loc_adjoint = vec![[0.0 as Real; 3]; nat];
+        let mut workspace = MultipoleCgtoWorkspace::default();
+        let vec0 = [0.0, 0.0, 0.0];
+
+        for iat in range {
+            let is = basis.ish_at[iat];
+            let nsh_i = basis.nsh_at[iat];
+            let pos_i = structure.positions[iat];
+            let start = adjacency.inl()[iat];
+            let end = adjacency.inl()[iat + 1];
+
+            for idx in start..end {
+                let jat = adjacency.nlat()[idx];
+                let itr = adjacency.nltr()[idx];
+                let js = basis.ish_at[jat];
+                let nsh_j = basis.nsh_at[jat];
+                let pos_j = structure.positions[jat];
+                let vec = [
+                    pos_i[0] - pos_j[0] - translations_arr[[0, itr]],
+                    pos_i[1] - pos_j[1] - translations_arr[[1, itr]],
+                    pos_i[2] - pos_j[2] - translations_arr[[2, itr]],
+                ];
+                let r2 = vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2];
+                if r2 <= Real::EPSILON {
+                    continue;
+                }
+
+                for ish in 0..nsh_i {
+                    let i_shell = is + ish;
+                    let i_type = basis.sh2type[i_shell];
+                    let ii = basis.iao_sh[i_shell];
+                    let cgto_i = basis
+                        .cgtos
+                        .get(ish * ntypes + i_type)
+                        .and_then(|shell| shell.first())
+                        .expect("basis internal CGTO missing");
+
+                    for jsh in 0..nsh_j {
+                        let j_shell = js + jsh;
+                        let j_type = basis.sh2type[j_shell];
+                        let jj = basis.iao_sh[j_shell];
+                        let cgto_j = basis
+                            .cgtos
+                            .get(jsh * ntypes + j_type)
+                            .and_then(|shell| shell.first())
+                            .expect("basis internal CGTO missing");
+
+                        multipole_cgto_into(cgto_j, cgto_i, r2, &vec, intcut, &mut workspace);
+                        let s_block = &workspace.overlap;
+                        let d_block = &workspace.dipole;
+                        let (nao_j, nao_i) = s_block.dim();
+                        for iao in 0..nao_i {
+                            let col = ii + iao;
+                            for jao in 0..nao_j {
+                                let row = jj + jao;
+                                let mut weight = density[[row, col]];
+                                if iat != jat {
+                                    weight += density[[col, row]];
+                                }
+                                let half_w = 0.5 * weight;
+                                let s = s_block[[jao, iao]];
+                                for component in 0..3 {
+                                    let di_c = d_block[component][[jao, iao]];
+                                    let dj_c = di_c + vec[component] * s;
+                                    loc_adjoint[iat][component] -= half_w * di_c;
+                                    loc_adjoint[jat][component] -= half_w * dj_c;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Central onsite zero-vector pass for atom `iat`.
+            for local_ish in 0..nsh_i {
+                let ish = is + local_ish;
+                let i_type = basis.sh2type[ish];
+                let ii = basis.iao_sh[ish];
+                let cgto_i = basis
+                    .cgtos
+                    .get(local_ish * ntypes + i_type)
+                    .and_then(|shell| shell.first())
+                    .expect("basis internal CGTO missing");
+
+                for local_jsh in 0..=local_ish {
+                    let jsh = is + local_jsh;
+                    let j_type = basis.sh2type[jsh];
+                    let jj = basis.iao_sh[jsh];
+                    let cgto_j = basis
+                        .cgtos
+                        .get(local_jsh * ntypes + j_type)
+                        .and_then(|shell| shell.first())
+                        .expect("basis internal CGTO missing");
+
+                    multipole_cgto_into(cgto_j, cgto_i, 0.0, &vec0, intcut, &mut workspace);
+                    let d_block = &workspace.dipole;
+                    let (nao_j, nao_i) = workspace.overlap.dim();
+                    for iao in 0..nao_i {
+                        let col = ii + iao;
+                        for jao in 0..nao_j {
+                            let row = jj + jao;
+                            let mut weight = density[[row, col]];
+                            if local_ish != local_jsh {
+                                weight += density[[col, row]];
+                            }
+                            for component in 0..3 {
+                                loc_adjoint[iat][component] -=
+                                    weight * d_block[component][[jao, iao]];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        loc_adjoint
+    });
+
+    let mut adjoint = Array2::zeros((nat, 3));
+    for part in parts {
+        for iat in 0..nat {
+            for component in 0..3 {
+                adjoint[[iat, component]] += part[iat][component];
+            }
+        }
+    }
+    Ok(adjoint)
 }
 
 

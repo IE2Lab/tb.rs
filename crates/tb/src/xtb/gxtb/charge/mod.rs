@@ -208,8 +208,6 @@ pub struct ScreenedCoulombCache {
 mod curvature;
 mod third_order_derivatives;
 
-use third_order_derivatives::ThirdOrderDerivatives;
-
 impl ScreenedCoulombCache {
     pub fn new(model: &SecondOrder, structure: &Structure, basis: &BasisSet) -> Result<Self> {
         Ok(Self {
@@ -436,7 +434,6 @@ pub struct Expansion {
     second_order_cache: Option<ScreenedCoulombCache>,
     second_order_structure: Structure,
     third_order: ThirdOrder,
-    third_order_derivatives: Option<ThirdOrderDerivatives>,
     fourth_order: FourthOrder,
     /// Lattice translations the shell-TB kernels were built with. A single
     /// zero row for molecules; the shared explicit-image list for crystals.
@@ -539,7 +536,6 @@ impl Expansion {
             second_order_cache,
             second_order_structure: structure.clone(),
             third_order,
-            third_order_derivatives: None,
             fourth_order,
             translations,
             first_order_offsite_potential: None,
@@ -634,29 +630,15 @@ impl Expansion {
                 out,
             );
         }
-        let build = || {
-            ThirdOrderDerivatives::new(
-                structure,
-                basis,
-                self.second_order.shell_hardness(),
-                self.translations.view(),
-            )
-        };
-        let local;
-        let derivatives = if structure.positions == self.second_order_structure.positions {
-            let cached = &mut self.third_order_derivatives;
-            if cached
-                .as_ref()
-                .is_none_or(|data| !data.matches_basis(basis))
-            {
-                *cached = Some(build());
-            }
-            cached.as_ref().expect("prepared TB3 geometry derivatives")
-        } else {
-            local = build();
-            &local
-        };
-        derivatives.contract(structure, basis, coordination_numbers, weight, out)
+        third_order_derivatives::contract_periodic(
+            structure,
+            basis,
+            self.second_order.shell_hardness(),
+            coordination_numbers,
+            self.translations.view(),
+            weight,
+            out,
+        )
     }
 
     pub fn fourth_order(&self) -> &FourthOrder {
@@ -1274,7 +1256,8 @@ impl Expansion {
     }
 
     /// Periodic TB2 and TB1-offsite kernel derivatives from the cached Eq. 101
-    /// Ewald partition; returns `(TB1 offsite, TB2)` `dE/dCN` adjoints.
+    /// Ewald partition in one fused parallel sweep; returns `(TB1 offsite, TB2)`
+    /// `dE/dCN` adjoints.
     fn periodic_kernel_derivatives(
         &mut self,
         structure: &Structure,
@@ -1283,101 +1266,50 @@ impl Expansion {
         fixed_shell_charges: &Array1<Real>,
         out: &mut GxtbShellTbFixedChargeGradient,
     ) -> Result<(Array1<Real>, Array1<Real>)> {
-        self.ensure_second_order_cache(basis)?;
-        let mut d_edcn_tb1_offsite = Array1::zeros(structure.natoms);
-        // TB2 is evaluated through one variationally closed cache.  The
-        // explicit coordinate derivative and the Hubbard/CN adjoint therefore
-        // differentiate exactly the matrix used by energy and potential
-        // construction, including its periodic Ewald partition.
-        let (tb2_gradient, tb2_sigma) = self
-            .second_order_cache
-            .as_mut()
-            .expect("Eq.101 cache was ensured before TB2 gradient")
-            .fixed_charge_gradient_sigma(
-                &self.second_order,
-                structure,
-                basis,
-                fixed_shell_charges,
-            )?;
-        out.second_order.assign(&tb2_gradient);
-        out.second_order_sigma.assign(&tb2_sigma);
-        let d_edcn_tb2 = self
-            .second_order_cache
-            .as_mut()
-            .expect("Eq.101 cache was ensured before TB2 CN adjoint")
-            .coordination_number_adjoint(
-                &self.second_order,
+        if structure.periodic == mctc::io::PeriodicBoundary::None {
+            return self.finite_kernel_derivatives(
                 structure,
                 basis,
                 coordination_numbers,
                 fixed_shell_charges,
-            )?;
-
-        // TB1 offsite differentiates the full Eq.101 lattice kernel. Only the
-        // central onsite hardness is removed; it has no fixed-CN coordinate or
-        // strain derivative. Its CN derivative is subtracted below.
-        let reference = self.first_order.reference_shell_charge().clone();
-        let (tb1_offsite_gradient, tb1_offsite_sigma) = self
+                out,
+            );
+        }
+        self.ensure_second_order_cache(basis)?;
+        let charges = fixed_shell_charges
+            .as_slice()
+            .expect("owned shell charges are contiguous");
+        let reference = self.first_order.reference_shell_charge();
+        let reference = reference
+            .as_slice()
+            .ok_or_else(|| Error::InvalidInput("TB1 reference charges are not contiguous".into()))?;
+        let kernel = self
             .second_order_cache
             .as_mut()
-            .expect("Eq.101 cache was ensured before TB1 offsite gradient")
+            .expect("Eq.101 cache was ensured before periodic kernel derivatives")
             .inner
-            .bilinear_fixed_charge_gradient_sigma(
+            .periodic_shell_kernel_derivatives(
                 self.second_order.effective_coulomb(),
                 structure,
                 basis,
-                fixed_shell_charges,
-                &reference,
-                false,
+                charges,
+                reference,
             )?;
-        out.first_order_offsite.assign(&tb1_offsite_gradient);
-        out.first_order_offsite_sigma.assign(&tb1_offsite_sigma);
-
-        // Differentiate the same kernel minus central onsite hardness.
-        // Folded self images remain, including diagonal shell entries.
-        // A diagonal entry has weight q_i r_i; each other lower-triangle
-        // entry has weight q_i r_j + q_j r_i.
-        let dkernel_dgamma = self
-            .second_order_cache
-            .as_mut()
-            .expect("Eq.101 cache was ensured before TB1 CN adjoint")
-            .inner
-            .gamma_derivative_matrix(self.second_order.effective_coulomb(), structure, basis)?;
+        out.second_order.assign(&kernel.quadratic_gradient);
+        out.second_order_sigma.assign(&kernel.quadratic_sigma);
+        out.first_order_offsite.assign(&kernel.reference_gradient);
+        out.first_order_offsite_sigma.assign(&kernel.reference_sigma);
+        let mut d_edcn_tb1_offsite = Array1::zeros(structure.natoms);
+        let mut d_edcn_tb2 = Array1::zeros(structure.natoms);
         for ish in 0..basis.nsh {
             let iat = basis.sh2at[ish];
-            let local_i = ish - basis.ish_at[iat];
-            let ui = self.second_order.shell_hardness[[local_i, iat]];
             let dui_dcn = required_gxtb_tb2_shell_hardness_cn_derivative(
                 structure.elements[iat].atomic_number() as usize,
-                local_i,
+                ish - basis.ish_at[iat],
                 coordination_numbers[iat],
             )?;
-
-            for jsh in 0..=ish {
-                let jat = basis.sh2at[jsh];
-                let local_j = jsh - basis.ish_at[jat];
-                let uj = self.second_order.shell_hardness[[local_j, jat]];
-                let duj_dcn = required_gxtb_tb2_shell_hardness_cn_derivative(
-                    structure.elements[jat].atomic_number() as usize,
-                    local_j,
-                    coordination_numbers[jat],
-                )?;
-                let pair_weight = if ish == jsh {
-                    fixed_shell_charges[ish] * reference[ish]
-                } else {
-                    fixed_shell_charges[ish] * reference[jsh]
-                        + fixed_shell_charges[jsh] * reference[ish]
-                };
-                if pair_weight == 0.0 {
-                    continue;
-                }
-                let d_a_dgamma = dkernel_dgamma[[jsh, ish]]
-                    - if iat == jat { 1.0 } else { 0.0 };
-                d_edcn_tb1_offsite[iat] +=
-                    pair_weight * d_a_dgamma * harmonic_average_derivative_lhs(ui, uj) * dui_dcn;
-                d_edcn_tb1_offsite[jat] +=
-                    pair_weight * d_a_dgamma * harmonic_average_derivative_rhs(ui, uj) * duj_dcn;
-            }
+            d_edcn_tb1_offsite[iat] += kernel.reference_hardness[ish] * dui_dcn;
+            d_edcn_tb2[iat] += kernel.quadratic_hardness[ish] * dui_dcn;
         }
         Ok((d_edcn_tb1_offsite, d_edcn_tb2))
     }
@@ -3150,6 +3082,7 @@ fn harmonic_average_derivative_rhs(lhs: Real, rhs: Real) -> Real {
     harmonic_average_derivative_lhs(rhs, lhs)
 }
 
+#[cfg(test)]
 fn gxtb_tb3_offsite_tau_radial_derivative_over_r(
     lhs_hardness: Real,
     rhs_hardness: Real,
@@ -3165,6 +3098,7 @@ fn gxtb_tb3_offsite_tau_radial_derivative_over_r(
     c * h * (1.0 - 2.0 * k * h * r + 0.5 * k * k * h * h * r * r) * (-k * h * r).exp() / r
 }
 
+#[cfg(test)]
 fn gxtb_tb3_offsite_tau_hardness_derivative_lhs(
     lhs_hardness: Real,
     rhs_hardness: Real,
@@ -3175,6 +3109,7 @@ fn gxtb_tb3_offsite_tau_hardness_derivative_lhs(
         / (lhs_hardness * lhs_hardness)
 }
 
+#[cfg(test)]
 fn gxtb_tb3_offsite_tau_hardness_derivative_rhs(
     lhs_hardness: Real,
     rhs_hardness: Real,
@@ -3185,6 +3120,7 @@ fn gxtb_tb3_offsite_tau_hardness_derivative_rhs(
         / (rhs_hardness * rhs_hardness)
 }
 
+#[cfg(test)]
 fn gxtb_tb3_offsite_tau_inverse_average_derivative(inverse_average: Real, distance: Real) -> Real {
     let k = GXTB_TB3_KERNEL_STRENGTH;
     let c = GXTB_TB3_CONSTRUCTOR_RANGE;
@@ -3203,6 +3139,7 @@ fn gxtb_tb3_onsite_tau_derivative_rhs(lhs_hardness: Real, rhs_hardness: Real) ->
     -GXTB_TB3_SCREENING_EXPONENT / (h * h * h * rhs_hardness * rhs_hardness)
 }
 
+#[cfg(test)]
 fn add_shell_tb_gradient_pair(
     gradient: &mut Array2<Real>,
     iat: usize,
@@ -3436,9 +3373,149 @@ fn build_gxtb_tb3_tau_matrix(
     translations: ArrayView2<'_, Real>,
 ) -> Result<Array2<Real>> {
     validate_gxtb_tb3_static_inputs(structure, basis, shell_hardness, translations)?;
-    let mut tau_matrix = Array2::zeros((basis.nsh, basis.nsh));
-    // Every entry is its own translation sum, so fixed row chunks give the
-    // same bits for every worker count.
+    let nat = structure.natoms;
+    let nsh = basis.nsh;
+    let mut tau_matrix = Array2::zeros((nsh, nsh));
+    if nat == 0 || nsh == 0 {
+        return Ok(tau_matrix);
+    }
+
+    let trans_vecs: Vec<[Real; 3]> = if translations.nrows() == 0 {
+        vec![[0.0; 3]]
+    } else {
+        (0..translations.nrows())
+            .map(|r| [translations[[r, 0]], translations[[r, 1]], translations[[r, 2]]])
+            .collect()
+    };
+    let positions: Vec<[Real; 3]> = structure
+        .positions
+        .iter()
+        .map(|p| [p.x, p.y, p.z])
+        .collect();
+    let shell_u: Vec<Real> = (0..nsh)
+        .map(|ish| {
+            let iat = basis.sh2at[ish];
+            shell_hardness[[ish - basis.ish_at[iat], iat]]
+        })
+        .collect();
+    let inv_u: Vec<Real> = shell_u.iter().map(|&u| u.recip()).collect();
+    let min_inv_u = inv_u.iter().copied().fold(Real::INFINITY, Real::min);
+    let max_r2 = if min_inv_u > 0.0 && min_inv_u.is_finite() {
+        let rmax = 50.0 / (GXTB_TB3_KERNEL_STRENGTH * min_inv_u);
+        rmax * rmax
+    } else {
+        Real::INFINITY
+    };
+
+    let symmetric = third_order_derivatives::translations_are_centrosymmetric(&trans_vecs);
+    let ntrans = trans_vecs.len().max(1);
+
+    if symmetric {
+        let row_work: Vec<usize> = (0..nat)
+            .map(|i| {
+                let nsh_i = basis.nsh_at[i];
+                let pairs: usize = (0..=i).map(|j| nsh_i * basis.nsh_at[j]).sum();
+                (pairs * ntrans).max(1)
+            })
+            .collect();
+        let total_work: usize = row_work.iter().sum();
+        let chunks = crate::parallel::balanced_ranges(&row_work, 64);
+        let workers = crate::parallel::thread_count(chunks.len(), total_work, 1 << 12);
+        let parts: Vec<(usize, Array2<Real>)> =
+            crate::parallel::map_dynamic(chunks, workers, |_, range| {
+                let sh_start = basis.ish_at[range.start];
+                let sh_end = basis.ish_at[range.end - 1] + basis.nsh_at[range.end - 1];
+                let mut local = Array2::<Real>::zeros((sh_end - sh_start, nsh));
+                let mut radii = Vec::with_capacity(trans_vecs.len());
+                for iat in range {
+                    let ii = basis.ish_at[iat];
+                    let nsh_i = basis.nsh_at[iat];
+                    let pi = positions[iat];
+                    for jat in 0..iat {
+                        let jj = basis.ish_at[jat];
+                        let nsh_j = basis.nsh_at[jat];
+                        let pj = positions[jat];
+                        let dx = pj[0] - pi[0];
+                        let dy = pj[1] - pi[1];
+                        let dz = pj[2] - pi[2];
+                        radii.clear();
+                        for &t in &trans_vecs {
+                            let vx = dx + t[0];
+                            let vy = dy + t[1];
+                            let vz = dz + t[2];
+                            let r2 = vx * vx + vy * vy + vz * vz;
+                            if r2 > 1.0e-24 && r2 <= max_r2 {
+                                radii.push(r2.sqrt());
+                            }
+                        }
+                        if radii.is_empty() {
+                            continue;
+                        }
+                        for li in 0..nsh_i {
+                            let ish = ii + li;
+                            let inv_ui = inv_u[ish];
+                            let row = ish - sh_start;
+                            for lj in 0..nsh_j {
+                                let jsh = jj + lj;
+                                let h = 0.5 * (inv_ui + inv_u[jsh]);
+                                let kh = GXTB_TB3_KERNEL_STRENGTH * h;
+                                let mut sum = 0.0;
+                                for &r in &radii {
+                                    if kh * r <= 50.0 {
+                                        sum += gxtb_tb3_tau_from_inverse_average(h, r);
+                                    }
+                                }
+                                local[[row, jsh]] = sum;
+                            }
+                        }
+                    }
+
+                    // Same-atom block (iat == jat): onsite + translated self-images.
+                    radii.clear();
+                    let mut onsite_count = 0usize;
+                    for &t in &trans_vecs {
+                        let r2 = t[0] * t[0] + t[1] * t[1] + t[2] * t[2];
+                        if r2 <= 1.0e-24 {
+                            onsite_count += 1;
+                        } else if r2 <= max_r2 {
+                            radii.push(r2.sqrt());
+                        }
+                    }
+                    for li in 0..nsh_i {
+                        let ish = ii + li;
+                        let inv_ui = inv_u[ish];
+                        let row = ish - sh_start;
+                        for lj in 0..=li {
+                            let jsh = ii + lj;
+                            let h = 0.5 * (inv_ui + inv_u[jsh]);
+                            let kh = GXTB_TB3_KERNEL_STRENGTH * h;
+                            let mut sum = if onsite_count > 0 {
+                                onsite_count as Real * (-GXTB_TB3_SCREENING_EXPONENT / (h * h))
+                            } else {
+                                0.0
+                            };
+                            for &r in &radii {
+                                if kh * r <= 50.0 {
+                                    sum += gxtb_tb3_tau_from_inverse_average(h, r);
+                                }
+                            }
+                            local[[row, jsh]] = sum;
+                        }
+                    }
+                }
+                (sh_start, local)
+            });
+        for (sh_start, local) in parts {
+            let nrows = local.nrows();
+            tau_matrix
+                .slice_mut(ndarray::s![sh_start..sh_start + nrows, ..])
+                .assign(&local);
+        }
+        crate::parallel::reflect_lower_to_upper(&mut tau_matrix);
+        return Ok(tau_matrix);
+    }
+
+    // Non-centrosymmetric fallback.
     crate::parallel::fill_rows::<Error>(&mut tau_matrix, TAU_SUMS_PER_WORKER, |ish, row| {
         let iat = basis.sh2at[ish];
         let ilocal = ish - basis.ish_at[iat];

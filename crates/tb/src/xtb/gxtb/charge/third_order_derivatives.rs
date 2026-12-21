@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(test)]
 #[derive(Default)]
 struct TauDerivative {
     position: [Real; 3],
@@ -7,11 +8,13 @@ struct TauDerivative {
     hardness: [Real; 2],
 }
 
+#[cfg(test)]
 pub(super) struct ThirdOrderDerivatives {
     shell_atoms: Vec<usize>,
     pairs: Vec<TauDerivative>,
 }
 
+#[cfg(test)]
 impl ThirdOrderDerivatives {
     pub(super) fn new(
         structure: &Structure,
@@ -63,10 +66,6 @@ impl ThirdOrderDerivatives {
             pairs,
             shell_atoms: basis.sh2at.clone(),
         }
-    }
-
-    pub(super) fn matches_basis(&self, basis: &BasisSet) -> bool {
-        self.shell_atoms == basis.sh2at
     }
 
     pub(super) fn contract(
@@ -202,6 +201,308 @@ pub(super) fn contract_finite(
         (gradient, sigma, adjoint)
     });
     let mut adjoint = Array1::zeros(structure.natoms);
+    for (gradient, sigma, part) in partials {
+        for (atom, row) in gradient.iter().enumerate() {
+            for a in 0..3 {
+                out.third_order[[atom, a]] += row[a];
+            }
+        }
+        for a in 0..3 {
+            for b in 0..3 {
+                out.third_order_sigma[[a, b]] += sigma[a][b];
+            }
+        }
+        for (atom, value) in part.iter().enumerate() {
+            adjoint[atom] += value;
+        }
+    }
+    Ok(adjoint)
+}
+
+pub(super) fn translations_are_centrosymmetric(trans: &[[Real; 3]]) -> bool {
+    trans.iter().all(|t| {
+        trans.iter().any(|u| {
+            (t[0] + u[0]).abs() <= 1.0e-12
+                && (t[1] + u[1]).abs() <= 1.0e-12
+                && (t[2] + u[2]).abs() <= 1.0e-12
+        })
+    })
+}
+
+/// Periodic TB3 fixed-charge derivative without materializing the `nsh^2` table.
+///
+/// Mirrors [`contract_finite`] across explicit periodic translations: hoists
+/// atom-pair image distances outside the shell-pair loop, reuses one
+/// `exp(-k h r)` for radial and hardness derivatives, skips exponentially
+/// negligible images (`k h_min r > 50`), and uses unordered `(i, j)` symmetry
+/// whenever the translation set is centrosymmetric.
+pub(super) fn contract_periodic(
+    structure: &Structure,
+    basis: &BasisSet,
+    hardness: &Array2<Real>,
+    cn: &[Real],
+    translations: ArrayView2<'_, Real>,
+    weight: impl Fn(usize, usize) -> Real + Sync,
+    out: &mut GxtbShellTbFixedChargeGradient,
+) -> Result<Array1<Real>> {
+    let nat = structure.natoms;
+    let shell_hardness: Vec<Real> = basis
+        .sh2at
+        .iter()
+        .enumerate()
+        .map(|(shell, &atom)| hardness[[shell - basis.ish_at[atom], atom]])
+        .collect();
+    let inv_hardness: Vec<Real> = shell_hardness.iter().map(|&u| u.recip()).collect();
+    let hardness_cn = basis
+        .sh2at
+        .iter()
+        .enumerate()
+        .map(|(shell, &atom)| {
+            required_gxtb_tb2_shell_hardness_cn_derivative(
+                structure.elements[atom].atomic_number() as usize,
+                shell - basis.ish_at[atom],
+                cn[atom],
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let trans_vecs: Vec<[Real; 3]> = if translations.nrows() == 0 {
+        vec![[0.0; 3]]
+    } else {
+        (0..translations.nrows())
+            .map(|r| [translations[[r, 0]], translations[[r, 1]], translations[[r, 2]]])
+            .collect()
+    };
+    let positions: Vec<[Real; 3]> = structure
+        .positions
+        .iter()
+        .map(|p| [p.x, p.y, p.z])
+        .collect();
+    let (k, c) = (GXTB_TB3_KERNEL_STRENGTH, GXTB_TB3_CONSTRUCTOR_RANGE);
+    let min_inv_u = inv_hardness
+        .iter()
+        .copied()
+        .fold(Real::INFINITY, Real::min);
+    let max_r2 = if min_inv_u > 0.0 && min_inv_u.is_finite() {
+        let rmax = 50.0 / (k * min_inv_u);
+        rmax * rmax
+    } else {
+        Real::INFINITY
+    };
+
+    let symmetric = translations_are_centrosymmetric(&trans_vecs);
+    let ntrans = trans_vecs.len().max(1);
+
+    let partials = if symmetric {
+        let row_work: Vec<usize> = (0..nat)
+            .map(|i| {
+                let nsh_i = basis.nsh_at[i];
+                let pairs: usize = (0..=i).map(|j| nsh_i * basis.nsh_at[j]).sum();
+                (pairs * ntrans).max(1)
+            })
+            .collect();
+        let total_work: usize = row_work.iter().sum();
+        let chunks = crate::parallel::balanced_ranges(&row_work, 64);
+        let workers = crate::parallel::thread_count(chunks.len(), total_work, 1 << 12);
+        crate::parallel::map_dynamic(chunks, workers, |_, range| {
+            let mut gradient = vec![[0.0 as Real; 3]; range.end];
+            let mut sigma = [[0.0 as Real; 3]; 3];
+            let mut adjoint = vec![0.0 as Real; range.end];
+            for i in range {
+                let shells_i = basis.ish_at[i]..basis.ish_at[i] + basis.nsh_at[i];
+                let pi = positions[i];
+                for j in 0..i {
+                    let shells_j = basis.ish_at[j]..basis.ish_at[j] + basis.nsh_at[j];
+                    let pj = positions[j];
+                    let dx = pi[0] - pj[0];
+                    let dy = pi[1] - pj[1];
+                    let dz = pi[2] - pj[2];
+                    for &t in &trans_vecs {
+                        let vector = [dx - t[0], dy - t[1], dz - t[2]];
+                        let radius2 =
+                            vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2];
+                        if radius2 <= 1.0e-24 || radius2 > max_r2 {
+                            continue;
+                        }
+                        let r = radius2.sqrt();
+                        let inv_r2 = 1.0 / radius2;
+                        let mut radial = 0.0;
+                        for s in shells_i.clone() {
+                            let inv_us = inv_hardness[s];
+                            let inv_us2 = inv_us * inv_us;
+                            let hcn_s = hardness_cn[s];
+                            for t_sh in shells_j.clone() {
+                                let inv_ut = inv_hardness[t_sh];
+                                let h = 0.5 * (inv_us + inv_ut);
+                                let khr = k * h * r;
+                                if khr > 50.0 {
+                                    continue;
+                                }
+                                let w = weight(s, t_sh) + weight(t_sh, s);
+                                if w == 0.0 {
+                                    continue;
+                                }
+                                let f = c
+                                    * r
+                                    * (1.0 - 2.0 * khr + 0.5 * khr * khr)
+                                    * (-khr).exp();
+                                radial += w * f * h * inv_r2;
+                                adjoint[i] += w * (-0.5 * f * inv_us2) * hcn_s;
+                                adjoint[j] +=
+                                    w * (-0.5 * f * inv_ut * inv_ut) * hardness_cn[t_sh];
+                            }
+                        }
+                        for a in 0..3 {
+                            let pair = radial * vector[a];
+                            gradient[i][a] += pair;
+                            gradient[j][a] -= pair;
+                            for b in 0..3 {
+                                sigma[a][b] += pair * vector[b];
+                            }
+                        }
+                    }
+                }
+                // Same-atom (i == j): onsite (r2 <= 1e-24) and translated self-images.
+                for &t in &trans_vecs {
+                    let vector = [-t[0], -t[1], -t[2]];
+                    let radius2 =
+                        vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2];
+                    if radius2 <= 1.0e-24 {
+                        for s in shells_i.clone() {
+                            let us = shell_hardness[s];
+                            for t_sh in shells_i.clone() {
+                                let ut = shell_hardness[t_sh];
+                                adjoint[i] += weight(s, t_sh)
+                                    * (gxtb_tb3_onsite_tau_derivative_lhs(us, ut) * hardness_cn[s]
+                                        + gxtb_tb3_onsite_tau_derivative_rhs(us, ut)
+                                            * hardness_cn[t_sh]);
+                            }
+                        }
+                        continue;
+                    }
+                    if radius2 > max_r2 {
+                        continue;
+                    }
+                    let r = radius2.sqrt();
+                    let inv_r2 = 1.0 / radius2;
+                    let mut radial = 0.0;
+                    for s in shells_i.clone() {
+                        let inv_us = inv_hardness[s];
+                        let inv_us2 = inv_us * inv_us;
+                        let hcn_s = hardness_cn[s];
+                        for t_sh in shells_i.clone() {
+                            let inv_ut = inv_hardness[t_sh];
+                            let h = 0.5 * (inv_us + inv_ut);
+                            let khr = k * h * r;
+                            if khr > 50.0 {
+                                continue;
+                            }
+                            let w = weight(s, t_sh);
+                            if w == 0.0 {
+                                continue;
+                            }
+                            let f = c * r * (1.0 - 2.0 * khr + 0.5 * khr * khr) * (-khr).exp();
+                            radial += w * f * h * inv_r2;
+                            adjoint[i] += w
+                                * ((-0.5 * f * inv_us2) * hcn_s
+                                    + (-0.5 * f * inv_ut * inv_ut) * hardness_cn[t_sh]);
+                        }
+                    }
+                    for a in 0..3 {
+                        let pair = radial * vector[a];
+                        for b in 0..3 {
+                            sigma[a][b] += pair * vector[b];
+                        }
+                    }
+                }
+            }
+            (gradient, sigma, adjoint)
+        })
+    } else {
+        // Non-centrosymmetric fallback: directed pairs in parallel.
+        let chunks = nat.min(64);
+        let workers = crate::parallel::thread_count(chunks, nat * nat * ntrans, 1 << 12);
+        crate::parallel::map_chunks(chunks, workers, |chunk| {
+            let range = crate::parallel::chunk_range(nat, chunks, chunk);
+            let mut gradient = vec![[0.0 as Real; 3]; nat];
+            let mut sigma = [[0.0 as Real; 3]; 3];
+            let mut adjoint = vec![0.0 as Real; nat];
+            for i in range {
+                let shells_i = basis.ish_at[i]..basis.ish_at[i] + basis.nsh_at[i];
+                let pi = positions[i];
+                for j in 0..nat {
+                    let shells_j = basis.ish_at[j]..basis.ish_at[j] + basis.nsh_at[j];
+                    let pj = positions[j];
+                    let dx = pi[0] - pj[0];
+                    let dy = pi[1] - pj[1];
+                    let dz = pi[2] - pj[2];
+                    for &t in &trans_vecs {
+                        let vector = [dx - t[0], dy - t[1], dz - t[2]];
+                        let radius2 =
+                            vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2];
+                        if radius2 <= 1.0e-24 {
+                            if i == j {
+                                for s in shells_i.clone() {
+                                    let us = shell_hardness[s];
+                                    for t_sh in shells_j.clone() {
+                                        let ut = shell_hardness[t_sh];
+                                        adjoint[i] += weight(s, t_sh)
+                                            * (gxtb_tb3_onsite_tau_derivative_lhs(us, ut)
+                                                * hardness_cn[s]
+                                                + gxtb_tb3_onsite_tau_derivative_rhs(us, ut)
+                                                    * hardness_cn[t_sh]);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        if radius2 > max_r2 {
+                            continue;
+                        }
+                        let r = radius2.sqrt();
+                        let inv_r2 = 1.0 / radius2;
+                        let mut radial = 0.0;
+                        for s in shells_i.clone() {
+                            let inv_us = inv_hardness[s];
+                            let inv_us2 = inv_us * inv_us;
+                            let hcn_s = hardness_cn[s];
+                            for t_sh in shells_j.clone() {
+                                let inv_ut = inv_hardness[t_sh];
+                                let h = 0.5 * (inv_us + inv_ut);
+                                let khr = k * h * r;
+                                if khr > 50.0 {
+                                    continue;
+                                }
+                                let w = weight(s, t_sh);
+                                if w == 0.0 {
+                                    continue;
+                                }
+                                let f =
+                                    c * r * (1.0 - 2.0 * khr + 0.5 * khr * khr) * (-khr).exp();
+                                radial += w * f * h * inv_r2;
+                                adjoint[i] += w * (-0.5 * f * inv_us2) * hcn_s;
+                                adjoint[j] +=
+                                    w * (-0.5 * f * inv_ut * inv_ut) * hardness_cn[t_sh];
+                            }
+                        }
+                        for a in 0..3 {
+                            let pair = radial * vector[a];
+                            if i != j {
+                                gradient[i][a] += pair;
+                                gradient[j][a] -= pair;
+                            }
+                            for b in 0..3 {
+                                sigma[a][b] += pair * vector[b];
+                            }
+                        }
+                    }
+                }
+            }
+            (gradient, sigma, adjoint)
+        })
+    };
+
+    let mut adjoint = Array1::zeros(nat);
     for (gradient, sigma, part) in partials {
         for (atom, row) in gradient.iter().enumerate() {
             for a in 0..3 {

@@ -148,38 +148,82 @@ impl Electrostatics {
         if rebuild {
             let images = self.higher_rank_images(structure)?;
             let n = structure.natoms;
-            let mut pairs = Vec::with_capacity(n * (n + 1) / 2);
-            for i in 0..n {
-                for j in i..n {
-                    let mut entry = HigherRankPair {
-                        i,
-                        j,
-                        dq: [0.0; 18],
-                        qq: [0.0; 36],
-                    };
-                    for &t in &images {
-                        if i == j && t.iter().all(|v| v.abs() <= 1e-14) {
-                            continue;
-                        }
-                        let d = structure.positions[j] - structure.positions[i]
-                            + nalgebra::Vector3::from(t);
-                        let r = d.norm();
-                        if r >= self.higher_rank_cutoff[0] {
-                            continue;
-                        }
-                        let pair = self.pair_geometry_with_translation(structure, i, j, t)?;
-                        let (w, _) = window(r, self.higher_rank_cutoff);
-                        let factor = if i == j { 0.5 * w } else { w };
-                        let (b, a) = bare_tensors(pair);
-                        for (x, y) in entry.dq.iter_mut().zip(b) {
-                            *x += factor * y;
-                        }
-                        for (x, y) in entry.qq.iter_mut().zip(a) {
-                            *x += factor * y;
+            let cutoff = self.higher_rank_cutoff[0];
+            let cutoff2 = cutoff * cutoff;
+            let cutoff_cfg = self.higher_rank_cutoff;
+            let damping = self.damping;
+            let ref_dist = &self.reference_distances;
+            let positions: Vec<[Real; 3]> = structure
+                .positions
+                .iter()
+                .map(|p| [p.x, p.y, p.z])
+                .collect();
+            let row_work: Vec<usize> = (0..n).map(|i| (n - i) * images.len().max(1)).collect();
+            let total_work: usize = row_work.iter().sum();
+            let chunks = crate::parallel::balanced_ranges(&row_work, 64);
+            let workers = crate::parallel::thread_count(chunks.len(), total_work, 1 << 13);
+            let parts: Result<Vec<Vec<HigherRankPair>>> =
+                crate::parallel::map_dynamic(chunks, workers, |_, range| {
+                    let mut local = Vec::new();
+                    for i in range {
+                        let pi = positions[i];
+                        for j in i..n {
+                            let pj = positions[j];
+                            let d0 = [pj[0] - pi[0], pj[1] - pi[1], pj[2] - pi[2]];
+                            let r0 = ref_dist[[i, j]];
+                            let mut entry = HigherRankPair {
+                                i,
+                                j,
+                                dq: [0.0; 18],
+                                qq: [0.0; 36],
+                            };
+                            let mut dq_acc = [0.0; 18];
+                            let mut qq_acc = [0.0; 36];
+                            let self_pair = i == j;
+                            let half_self = if self_pair { 0.5 } else { 1.0 };
+                            for &t in &images {
+                                let rx = d0[0] + t[0];
+                                let ry = d0[1] + t[1];
+                                let rz = d0[2] + t[2];
+                                let r2 = rx * rx + ry * ry + rz * rz;
+                                if r2 >= cutoff2 {
+                                    continue;
+                                }
+                                if self_pair && t[0].abs() <= 1e-14 && t[1].abs() <= 1e-14 && t[2].abs() <= 1e-14 {
+                                    continue;
+                                }
+                                if r2 <= Real::EPSILON {
+                                    return Err(Error::InvalidInput(format!(
+                                        "g-xTB AES pair ({i}, {j}) has zero distance"
+                                    )));
+                                }
+                                let r = r2.sqrt();
+                                let (w, _) = window(r, cutoff_cfg);
+                                let factor = half_self * w;
+                                let f7 = fast_damping_value(damping.k7, damping.k7s, r, r0);
+                                let f9 = fast_damping_value(damping.k9, damping.k9s, r, r0);
+                                accumulate_bare_tensors_fast(
+                                    [rx, ry, rz],
+                                    r2,
+                                    r,
+                                    factor * f7,
+                                    factor * f9,
+                                    &mut dq_acc,
+                                    &mut qq_acc,
+                                );
+                            }
+                            entry.dq = dq_acc;
+                            entry.qq = qq_acc;
+                            local.push(entry);
                         }
                     }
-                    pairs.push(entry);
-                }
+                    Ok(local)
+                })
+                .into_iter()
+                .collect();
+            let mut pairs = Vec::with_capacity(n * (n + 1) / 2);
+            for part in parts? {
+                pairs.extend(part);
             }
             *self.higher_rank_cache.borrow_mut() = Some(HigherRankCache {
                 signature,
@@ -239,26 +283,70 @@ impl Electrostatics {
             return Ok(());
         }
         let cache = self.higher_rank_pairs(structure)?;
+        let nat = structure.natoms;
         let wdq = weights.dipole_quadrupole;
         let wqq = weights.quadrupole_quadrupole;
+        let mut mu_s = vec![[0.0 as Real; 3]; nat];
+        let mut q_arr = vec![[0.0 as Real; 6]; nat];
+        for i in 0..nat {
+            let s = self.dipole_response_scale[i];
+            mu_s[i] = [s * mu[[0, i]], s * mu[[1, i]], s * mu[[2, i]]];
+            q_arr[i] = [
+                q[[0, i]],
+                q[[1, i]],
+                q[[2, i]],
+                q[[3, i]],
+                q[[4, i]],
+                q[[5, i]],
+            ];
+        }
+        let mut vdp_raw = vec![[0.0 as Real; 3]; nat];
+        let mut vqp_for = vec![[0.0 as Real; 6]; nat];
         for pair in &cache.pairs {
             let (i, j) = (pair.i, pair.j);
-            for a in 0..3 {
-                for b in 0..6 {
-                    let v = wdq * pair.dq[6 * a + b];
-                    let m = FORTRAN_TO_INTERNAL_QPAT_INDEX[b];
-                    pot.vdp[[a, i, spin]] += self.dipole_response_scale[i] * v * q[[b, j]];
-                    pot.vdp[[a, j, spin]] -= self.dipole_response_scale[j] * v * q[[b, i]];
-                    pot.vqp[[m, j, spin]] += self.dipole_response_scale[i] * v * mu[[a, i]];
-                    pot.vqp[[m, i, spin]] -= self.dipole_response_scale[j] * v * mu[[a, j]];
+            let qi = q_arr[i];
+            let qj = q_arr[j];
+            if wdq != 0.0 {
+                let mi = mu_s[i];
+                let mj = mu_s[j];
+                for a in 0..3 {
+                    let row = &pair.dq[6 * a..6 * a + 6];
+                    let mut dpi = 0.0;
+                    let mut dpj = 0.0;
+                    let w_mi = wdq * mi[a];
+                    let w_mj = wdq * mj[a];
+                    for b in 0..6 {
+                        let d = row[b];
+                        dpi += d * qj[b];
+                        dpj += d * qi[b];
+                        vqp_for[j][b] += w_mi * d;
+                        vqp_for[i][b] -= w_mj * d;
+                    }
+                    vdp_raw[i][a] += wdq * dpi;
+                    vdp_raw[j][a] -= wdq * dpj;
                 }
             }
-            for a in 0..6 {
-                for b in 0..6 {
-                    let v = wqq * pair.qq[6 * a + b];
-                    pot.vqp[[FORTRAN_TO_INTERNAL_QPAT_INDEX[a], i, spin]] += v * q[[b, j]];
-                    pot.vqp[[FORTRAN_TO_INTERNAL_QPAT_INDEX[b], j, spin]] += v * q[[a, i]];
+            if wqq != 0.0 {
+                for a in 0..6 {
+                    let row = &pair.qq[6 * a..6 * a + 6];
+                    let mut qi_acc = 0.0;
+                    let w_qia = wqq * qi[a];
+                    for b in 0..6 {
+                        let d = row[b];
+                        qi_acc += d * qj[b];
+                        vqp_for[j][b] += w_qia * d;
+                    }
+                    vqp_for[i][a] += wqq * qi_acc;
                 }
+            }
+        }
+        for i in 0..nat {
+            let s = self.dipole_response_scale[i];
+            for a in 0..3 {
+                pot.vdp[[a, i, spin]] += s * vdp_raw[i][a];
+            }
+            for (b, &m) in FORTRAN_TO_INTERNAL_QPAT_INDEX.iter().enumerate() {
+                pot.vqp[[m, i, spin]] += vqp_for[i][b];
             }
         }
         Ok(())
@@ -276,47 +364,211 @@ impl Electrostatics {
         }
         let images = self.higher_rank_images(structure)?;
         let n = structure.natoms;
-        for i in 0..n {
-            for j in i..n {
-                for &t in &images {
-                    if i == j && t.iter().all(|v| v.abs() <= 1e-14) {
-                        continue;
-                    }
-                    let r = (structure.positions[j] - structure.positions[i]
-                        + nalgebra::Vector3::from(t))
-                    .norm();
-                    if r >= self.higher_rank_cutoff[0] {
-                        continue;
-                    }
-                    let pair = self.pair_geometry_with_translation(structure, i, j, t)?;
-                    let energies = aes_pair_rank_dual_energies(
-                        pair,
-                        0.0,
-                        0.0,
-                        dipole_at(mu, i),
-                        dipole_at(mu, j),
-                        quadrupole_at(q, i),
-                        quadrupole_at(q, j),
-                        self.dipole_response_scale[i],
-                        self.dipole_response_scale[j],
-                        self.damping,
-                    );
-                    let (w, dw) = window(r, self.higher_rank_cutoff);
-                    let factor = if i == j { 0.5 } else { 1.0 };
-                    for k in [3, 4] {
-                        for a in 0..3 {
-                            let g = factor
-                                * (w * energies[k].derivative[a]
-                                    + dw * energies[k].value * pair.vec[a] / r);
-                            if i != j {
-                                ranks.gradient[k][[i, a]] -= g;
-                                ranks.gradient[k][[j, a]] += g;
+        let cutoff = self.higher_rank_cutoff[0];
+        let cutoff2 = cutoff * cutoff;
+        let cutoff_cfg = self.higher_rank_cutoff;
+        let damping = self.damping;
+        let ref_dist = &self.reference_distances;
+        let scales = self.dipole_response_scale.as_slice();
+        let positions: Vec<[Real; 3]> = structure
+            .positions
+            .iter()
+            .map(|p| [p.x, p.y, p.z])
+            .collect();
+        let dipoles: Vec<[Real; 3]> = (0..n).map(|i| dipole_at(mu, i)).collect();
+        let quadrupoles: Vec<[Real; 6]> = (0..n).map(|i| quadrupole_at(q, i)).collect();
+
+        let row_work: Vec<usize> = (0..n).map(|i| (n - i) * images.len().max(1)).collect();
+        let total_work: usize = row_work.iter().sum();
+        let chunks = crate::parallel::balanced_ranges(&row_work, 64);
+        let workers = crate::parallel::thread_count(chunks.len(), total_work, 1 << 13);
+
+        let parts: Result<Vec<(Vec<[Real; 3]>, Vec<[Real; 3]>, [[Real; 3]; 3], [[Real; 3]; 3])>> =
+            crate::parallel::map_dynamic(chunks, workers, |_, range| {
+                let mut grad_dq = vec![[0.0 as Real; 3]; n];
+                let mut grad_qq = vec![[0.0 as Real; 3]; n];
+                let mut sigma_dq = [[0.0 as Real; 3]; 3];
+                let mut sigma_qq = [[0.0 as Real; 3]; 3];
+                for i in range {
+                    let pi = positions[i];
+                    let mui = dipoles[i];
+                    let ti = quadrupoles[i];
+                    let si = scales[i];
+                    for j in i..n {
+                        let pj = positions[j];
+                        let d0 = [pj[0] - pi[0], pj[1] - pi[1], pj[2] - pi[2]];
+                        let r0 = ref_dist[[i, j]];
+                        let muj = dipoles[j];
+                        let tj = quadrupoles[j];
+                        let sj = scales[j];
+                        let self_pair = i == j;
+                        let factor = if self_pair { 0.5 } else { 1.0 };
+
+                        // Pair-constant contractions independent of lattice translation T.
+                        let ti_muj_vec = quadrupole_vector_contract(ti, muj);
+                        let tj_mui_vec = quadrupole_vector_contract(tj, mui);
+                        let tr_titj = ti[0] * tj[0]
+                            + ti[2] * tj[2]
+                            + ti[5] * tj[5]
+                            + 2.0 * (ti[1] * tj[1] + ti[3] * tj[3] + ti[4] * tj[4]);
+
+                        let mut g_dq_pair = [0.0 as Real; 3];
+                        let mut g_qq_pair = [0.0 as Real; 3];
+                        for &t in &images {
+                            let rx = d0[0] + t[0];
+                            let ry = d0[1] + t[1];
+                            let rz = d0[2] + t[2];
+                            let r2 = rx * rx + ry * ry + rz * rz;
+                            if r2 >= cutoff2 {
+                                continue;
                             }
-                            for b in 0..3 {
-                                ranks.sigma[k][[a, b]] += g * pair.vec[b];
+                            if self_pair
+                                && t[0].abs() <= 1e-14
+                                && t[1].abs() <= 1e-14
+                                && t[2].abs() <= 1e-14
+                            {
+                                continue;
+                            }
+                            if r2 <= Real::EPSILON {
+                                return Err(Error::InvalidInput(format!(
+                                    "g-xTB AES pair ({i}, {j}) has zero distance"
+                                )));
+                            }
+                            let rvec = [rx, ry, rz];
+                            let r = r2.sqrt();
+                            let inv_r = 1.0 / r;
+                            let inv_r2 = inv_r * inv_r;
+                            let inv_r4 = inv_r2 * inv_r2;
+                            let inv_r7 = inv_r4 * inv_r2 * inv_r;
+                            let inv_r9 = inv_r7 * inv_r2;
+
+                            let (w, dw) = window(r, cutoff_cfg);
+                            let (f7, df7) =
+                                fast_damping_value_and_deriv(damping.k7, damping.k7s, r, r0);
+                            let (f9, df9) =
+                                fast_damping_value_and_deriv(damping.k9, damping.k9s, r, r0);
+
+                            let r_mui = rx * mui[0] + ry * mui[1] + rz * mui[2];
+                            let r_muj = rx * muj[0] + ry * muj[1] + rz * muj[2];
+                            let ti_r = quadrupole_vector_contract(ti, rvec);
+                            let tj_r = quadrupole_vector_contract(tj, rvec);
+                            let ti_rr = rx * ti_r[0] + ry * ti_r[1] + rz * ti_r[2];
+                            let tj_rr = rx * tj_r[0] + ry * tj_r[1] + rz * tj_r[2];
+                            let ti_muj = ti_r[0] * muj[0] + ti_r[1] * muj[1] + ti_r[2] * muj[2];
+                            let tj_mui = tj_r[0] * mui[0] + tj_r[1] * mui[1] + tj_r[2] * mui[2];
+
+                            // DQ: E_dq = f7 * N_dq / r^7, where N_dq = si*(5*r_mui*tj_rr - 2*r2*tj_mui) - sj*(5*ti_rr*r_muj - 2*r2*ti_muj)
+                            let dq_i = 5.0 * ti_rr * r_muj - 2.0 * r2 * ti_muj;
+                            let dq_j = 5.0 * r_mui * tj_rr - 2.0 * r2 * tj_mui;
+                            let n_dq = si * dq_j - sj * dq_i;
+                            let wf7_r7 = factor * w * f7 * inv_r7;
+                            let rad_dq = factor
+                                * n_dq
+                                * inv_r7
+                                * ((w * df7 + dw * f7) * inv_r - 7.0 * w * f7 * inv_r2);
+                            let r_coeff_dq = rad_dq + wf7_r7 * (4.0 * sj * ti_muj - 4.0 * si * tj_mui);
+                            let c_mui = wf7_r7 * (5.0 * si * tj_rr);
+                            let c_muj = wf7_r7 * (-5.0 * sj * ti_rr);
+                            let c_tj_r = wf7_r7 * (10.0 * si * r_mui);
+                            let c_ti_r = wf7_r7 * (-10.0 * sj * r_muj);
+                            let c_tj_mui = wf7_r7 * (-2.0 * si * r2);
+                            let c_ti_muj = wf7_r7 * (2.0 * sj * r2);
+                            let gdq = [
+                                r_coeff_dq * rx
+                                    + c_mui * mui[0]
+                                    + c_muj * muj[0]
+                                    + c_tj_r * tj_r[0]
+                                    + c_ti_r * ti_r[0]
+                                    + c_tj_mui * tj_mui_vec[0]
+                                    + c_ti_muj * ti_muj_vec[0],
+                                r_coeff_dq * ry
+                                    + c_mui * mui[1]
+                                    + c_muj * muj[1]
+                                    + c_tj_r * tj_r[1]
+                                    + c_ti_r * ti_r[1]
+                                    + c_tj_mui * tj_mui_vec[1]
+                                    + c_ti_muj * ti_muj_vec[1],
+                                r_coeff_dq * rz
+                                    + c_mui * mui[2]
+                                    + c_muj * muj[2]
+                                    + c_tj_r * tj_r[2]
+                                    + c_ti_r * ti_r[2]
+                                    + c_tj_mui * tj_mui_vec[2]
+                                    + c_ti_muj * ti_muj_vec[2],
+                            ];
+
+                            // QQ: E_qq = f9 * N_qq / (3 r^9), N_qq = 35*ti_rr*tj_rr - 20*r2*(ti_r.tj_r) + 3*r4*tr_titj
+                            let ti_tj_rr =
+                                ti_r[0] * tj_r[0] + ti_r[1] * tj_r[1] + ti_r[2] * tj_r[2];
+                            let n_qq = 35.0 * ti_rr * tj_rr
+                                - 20.0 * r2 * ti_tj_rr
+                                + 3.0 * r2 * r2 * tr_titj;
+                            let wf9_3r9 = factor * w * f9 * (inv_r9 / 3.0);
+                            let rad_qq = factor
+                                * (n_qq / 3.0)
+                                * inv_r9
+                                * ((w * df9 + dw * f9) * inv_r - 9.0 * w * f9 * inv_r2);
+                            let r_coeff_qq =
+                                rad_qq + wf9_3r9 * (12.0 * r2 * tr_titj - 40.0 * ti_tj_rr);
+                            let ti_tj_r = quadrupole_vector_contract(ti, tj_r);
+                            let tj_ti_r = quadrupole_vector_contract(tj, ti_r);
+                            let c_ti_r_qq = wf9_3r9 * (70.0 * tj_rr);
+                            let c_tj_r_qq = wf9_3r9 * (70.0 * ti_rr);
+                            let c_cross_qq = wf9_3r9 * (-20.0 * r2);
+                            let gqq = [
+                                r_coeff_qq * rx
+                                    + c_ti_r_qq * ti_r[0]
+                                    + c_tj_r_qq * tj_r[0]
+                                    + c_cross_qq * (ti_tj_r[0] + tj_ti_r[0]),
+                                r_coeff_qq * ry
+                                    + c_ti_r_qq * ti_r[1]
+                                    + c_tj_r_qq * tj_r[1]
+                                    + c_cross_qq * (ti_tj_r[1] + tj_ti_r[1]),
+                                r_coeff_qq * rz
+                                    + c_ti_r_qq * ti_r[2]
+                                    + c_tj_r_qq * tj_r[2]
+                                    + c_cross_qq * (ti_tj_r[2] + tj_ti_r[2]),
+                            ];
+
+                            if !self_pair {
+                                for a in 0..3 {
+                                    g_dq_pair[a] += gdq[a];
+                                    g_qq_pair[a] += gqq[a];
+                                }
+                            }
+                            for a in 0..3 {
+                                for b in 0..3 {
+                                    sigma_dq[a][b] += gdq[a] * rvec[b];
+                                    sigma_qq[a][b] += gqq[a] * rvec[b];
+                                }
+                            }
+                        }
+                        if !self_pair {
+                            for a in 0..3 {
+                                grad_dq[i][a] -= g_dq_pair[a];
+                                grad_dq[j][a] += g_dq_pair[a];
+                                grad_qq[i][a] -= g_qq_pair[a];
+                                grad_qq[j][a] += g_qq_pair[a];
                             }
                         }
                     }
+                }
+                Ok((grad_dq, grad_qq, sigma_dq, sigma_qq))
+            })
+            .into_iter()
+            .collect();
+
+        for (gdq, gqq, sdq, sqq) in parts? {
+            for atom in 0..n {
+                for a in 0..3 {
+                    ranks.gradient[3][[atom, a]] += gdq[atom][a];
+                    ranks.gradient[4][[atom, a]] += gqq[atom][a];
+                }
+            }
+            for a in 0..3 {
+                for b in 0..3 {
+                    ranks.sigma[3][[a, b]] += sdq[a][b];
+                    ranks.sigma[4][[a, b]] += sqq[a][b];
                 }
             }
         }
@@ -441,16 +693,91 @@ mod image_tests {
     }
 }
 
+#[inline]
+fn fast_damping_value(k: Real, ks: Real, r: Real, r0: Real) -> Real {
+    let arg = ks * (r - r0);
+    if arg > 6.5 {
+        k
+    } else if arg < -6.5 {
+        0.0
+    } else {
+        0.5 * k * (1.0 - libm::erf(-arg))
+    }
+}
+
+#[inline]
+fn fast_damping_value_and_deriv(k: Real, ks: Real, r: Real, r0: Real) -> (Real, Real) {
+    let arg = ks * (r - r0);
+    if arg > 6.5 {
+        (k, 0.0)
+    } else if arg < -6.5 {
+        (0.0, 0.0)
+    } else {
+        let u = -arg;
+        let val = 0.5 * k * (1.0 - libm::erf(u));
+        let deriv = (k * ks / std::f64::consts::PI.sqrt()) * (-u * u).exp();
+        (val, deriv)
+    }
+}
+
 // Linear basis for symmetric quadrupoles in (xx,xy,yy,xz,yz,zz) order.
 // E_DQ = s_i mu_i^T B Q_j - s_j mu_j^T B Q_i; E_QQ = Q_i^T A Q_j.
-fn bare_tensors(pair: AesPair) -> ([Real; 18], [Real; 36]) {
-    higher_rank_tensors(
-        pair.vec,
-        pair.r2,
-        pair.distance,
-        pair.damping.f7,
-        pair.damping.f9,
-    )
+#[inline]
+fn accumulate_bare_tensors_fast(
+    r: [Real; 3],
+    r2: Real,
+    distance: Real,
+    wf7: Real,
+    wf9: Real,
+    dq: &mut [Real; 18],
+    qq: &mut [Real; 36],
+) {
+    let inv_r2 = 1.0 / r2;
+    let inv_r7 = inv_r2 * inv_r2 * inv_r2 / distance;
+    let inv_r9 = inv_r7 * inv_r2;
+    let s7 = wf7 * inv_r7;
+    let s9 = wf9 * (inv_r9 / 3.0);
+    let rx = r[0];
+    let ry = r[1];
+    let rz = r[2];
+    let v = [
+        [rx, 0.0, 0.0],
+        [ry, rx, 0.0],
+        [0.0, ry, 0.0],
+        [rz, 0.0, rx],
+        [0.0, rz, ry],
+        [0.0, 0.0, rz],
+    ];
+    let u = [
+        rx * rx,
+        2.0 * rx * ry,
+        ry * ry,
+        2.0 * rx * rz,
+        2.0 * ry * rz,
+        rz * rz,
+    ];
+    let two_r2 = 2.0 * r2;
+    for a in 0..3 {
+        let ra5 = 5.0 * r[a];
+        let base = 6 * a;
+        for b in 0..6 {
+            dq[base + b] += s7 * (ra5 * u[b] - two_r2 * v[b][a]);
+        }
+    }
+    let twenty_r2 = 20.0 * r2;
+    let three_r4 = 3.0 * r2 * r2;
+    for a in 0..6 {
+        let ua35 = 35.0 * u[a];
+        let va = v[a];
+        let trace_scale = if matches!(a, 1 | 3 | 4) { 2.0 } else { 1.0 };
+        qq[6 * a + a] += s9
+            * (ua35 * u[a] - twenty_r2 * dot3(va, va) + three_r4 * trace_scale);
+        for b in (a + 1)..6 {
+            let val = s9 * (ua35 * u[b] - twenty_r2 * dot3(va, v[b]));
+            qq[6 * a + b] += val;
+            qq[6 * b + a] += val;
+        }
+    }
 }
 
 fn higher_rank_tensors<T: GeometryScalar>(

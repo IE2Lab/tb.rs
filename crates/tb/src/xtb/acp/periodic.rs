@@ -32,7 +32,170 @@ impl AcpModel {
         basis: &BasisSet,
         cn: &[Real],
     ) -> Result<AcpProjectorSource> {
-        self.periodic_projector_source_with_images(structure, basis, cn, |_, _, _, _| {})
+        self.validate_inputs(structure, basis, cn)?;
+        let images = self.periodic_projector_images(structure, basis)?;
+        let naux = self.auxiliary_count(structure)?;
+        if naux == 0 {
+            return Ok(AcpProjectorSource {
+                nao: basis.nao,
+                naux,
+                overlap_blocks: Vec::new(),
+                overlap_values: Vec::new(),
+                weights: Array1::from_vec(self.auxiliary_weights(structure, cn)?),
+                periodic_images: Some(images),
+            });
+        }
+
+        let channels = self.auxiliary_channels(structure)?;
+        let nat = structure.natoms;
+        let positions: Vec<[Real; 3]> = structure
+            .positions
+            .iter()
+            .map(|p| [p.x, p.y, p.z])
+            .collect();
+        let aux_min_inv: Vec<Real> = (0..nat)
+            .map(|aux_atom| {
+                channels.list[channels.atom_start[aux_atom]..channels.atom_start[aux_atom + 1]]
+                    .iter()
+                    .flat_map(|ch| ch.cgto.exponents.iter().copied())
+                    .fold(Real::INFINITY, Real::min)
+                    .recip()
+            })
+            .collect();
+        let ao_min_inv: Vec<Real> = (0..nat)
+            .map(|ao_atom| {
+                (0..basis.nsh_at[ao_atom])
+                    .filter_map(|local_shell| acp_ao_shell_cgto(basis, ao_atom, local_shell).ok())
+                    .flat_map(|cgto| cgto.exponents.iter().copied())
+                    .fold(Real::INFINITY, Real::min)
+                    .recip()
+            })
+            .collect();
+
+        let chunks = nat.min(ACP_ATOM_CHUNKS);
+        let workers = crate::parallel::thread_count(chunks, chunks, 1);
+        let parts = crate::parallel::map_chunks(chunks, workers, |chunk| {
+            let atoms = crate::parallel::chunk_range(nat, chunks, chunk);
+            let mut blocks = Vec::new();
+            let mut values = Vec::new();
+            let mut cart = Array2::zeros((0, 0));
+            let mut tmp_buf = vec![0.0; MSAO[4] * MSAO[4]];
+            let mut sum_buf = vec![0.0; MSAO[4] * MSAO[4]];
+            let mut pair_images: Vec<([Real; 3], Real)> = Vec::with_capacity(512);
+            let mut ao_ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(nat);
+
+            for aux_atom in atoms {
+                let atom_channels =
+                    &channels.list[channels.atom_start[aux_atom]..channels.atom_start[aux_atom + 1]];
+                if atom_channels.is_empty() {
+                    continue;
+                }
+                let inv_aux = aux_min_inv[aux_atom];
+                let p_aux = positions[aux_atom];
+                pair_images.clear();
+                ao_ranges.clear();
+                for ao_atom in 0..nat {
+                    let max_r2 = basis.intcut * (inv_aux + ao_min_inv[ao_atom]);
+                    let p_ao = positions[ao_atom];
+                    let dx = p_ao[0] - p_aux[0];
+                    let dy = p_ao[1] - p_aux[1];
+                    let dz = p_ao[2] - p_aux[2];
+                    let img_start = pair_images.len();
+                    for image in &images {
+                        let v = [dx - image[0], dy - image[1], dz - image[2]];
+                        let r2 = dot(v, v);
+                        if r2 <= max_r2 {
+                            pair_images.push((v, r2));
+                        }
+                    }
+                    let img_end = pair_images.len();
+                    if img_end > img_start {
+                        ao_ranges.push((ao_atom, img_start, img_end));
+                    }
+                }
+                if ao_ranges.is_empty() {
+                    continue;
+                }
+                // Preserve canonical (aux_atom, channel, ao_atom, local_shell) block order
+                // required by panel-grouped Hamiltonian and curvature consumers.
+                for channel in atom_channels {
+                    let rows = MSAO[channel.cgto.angular];
+                    let inv_ch = channel.cgto.exponents[0].recip();
+                    for &(ao_atom, img_start, img_end) in &ao_ranges {
+                        let active_images = &pair_images[img_start..img_end];
+                        for local_shell in 0..basis.nsh_at[ao_atom] {
+                            let ao = acp_ao_shell_cgto(basis, ao_atom, local_shell)?;
+                            let ao_min = ao
+                                .exponents
+                                .iter()
+                                .copied()
+                                .fold(Real::INFINITY, Real::min);
+                            let pair_max_r2 = basis.intcut * (inv_ch + ao_min.recip());
+                            let global_shell = basis.ish_at[ao_atom] + local_shell;
+                            let cols = basis.nao_sh[global_shell];
+                            let count = rows * cols;
+                            let mut any = false;
+                            sum_buf[..count].fill(0.0);
+                            for &(v, r2) in active_images {
+                                if r2 > pair_max_r2 {
+                                    continue;
+                                }
+                                if acp_cgto_pair_fully_screened(&channel.cgto, ao, r2, basis.intcut) {
+                                    continue;
+                                }
+                                ::integral::tblite::overlap::overlap_cgto_into(
+                                    &channel.cgto,
+                                    ao,
+                                    r2,
+                                    &v,
+                                    basis.intcut,
+                                    &mut cart,
+                                    &mut tmp_buf[..count],
+                                );
+                                for idx in 0..count {
+                                    sum_buf[idx] += tmp_buf[idx];
+                                }
+                                any = true;
+                            }
+                            if any {
+                                let start = values.len();
+                                values.extend_from_slice(&sum_buf[..count]);
+                                blocks.push(AcpProjectorOverlapBlock {
+                                    ao_offset: basis.iao_sh[global_shell],
+                                    aux_offset: channel.offset,
+                                    start,
+                                    rows,
+                                    cols,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Ok::<_, Error>((blocks, values))
+        })
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+
+        let mut overlap_blocks = Vec::with_capacity(parts.iter().map(|p| p.0.len()).sum());
+        let mut overlap_values = Vec::with_capacity(parts.iter().map(|p| p.1.len()).sum());
+        for (mut blocks, mut values) in parts {
+            let offset = overlap_values.len();
+            for block in &mut blocks {
+                block.start += offset;
+            }
+            overlap_blocks.append(&mut blocks);
+            overlap_values.append(&mut values);
+        }
+
+        Ok(AcpProjectorSource {
+            nao: basis.nao,
+            naux,
+            overlap_blocks,
+            overlap_values,
+            weights: Array1::from_vec(self.auxiliary_weights(structure, cn)?),
+            periodic_images: Some(images),
+        })
     }
 
     /// Build the actual Bloch ACP operator B(k) W B(k)^dagger. The phase is
@@ -343,81 +506,163 @@ impl AcpModel {
             }
         }
         let projected = source.project_density(density)?;
-        let mut gradient = Array2::zeros((structure.natoms, 3));
-        let mut sigma = Array2::zeros((3, 3));
-        let mut basis_response = Array1::zeros(structure.natoms);
-        let ntypes = basis.nsh_id.len().max(1);
-        let mut aux_offset = 0;
-        for aux_atom in 0..structure.natoms {
-            for channel in &self
-                .element_parameters(structure.elements[aux_atom].atomic_number() as usize)?
-                .channels
-            {
-                let aux = auxiliary_cgto(channel)?;
-                let naux_channel = MSAO[channel.angular];
-                for ao_atom in 0..structure.natoms {
-                    for local_shell in 0..basis.nsh_at[ao_atom] {
-                        let shell = basis.ish_at[ao_atom] + local_shell;
-                        let ao = basis
-                            .cgtos
-                            .get(local_shell * ntypes + basis.sh2type[shell])
-                            .and_then(|g| g.first())
-                            .ok_or_else(|| {
-                                Error::InvalidInput(
-                                    "periodic ACP response AO shell is missing".into(),
-                                )
-                            })?;
-                        let nao = basis.nao_sh[shell];
-                        const MAX_PAIR: usize = MSAO[4] * MSAO[4];
-                        let count = naux_channel * nao;
-                        if count > MAX_PAIR {
-                            return Err(Error::InvalidInput(
-                                "periodic ACP response angular extent is unsupported".into(),
-                            ));
+        let channels = self.auxiliary_channels(structure)?;
+        let nat = structure.natoms;
+        let positions: Vec<[Real; 3]> = structure
+            .positions
+            .iter()
+            .map(|p| [p.x, p.y, p.z])
+            .collect();
+        let aux_min_inv: Vec<Real> = (0..nat)
+            .map(|aux_atom| {
+                channels.list[channels.atom_start[aux_atom]..channels.atom_start[aux_atom + 1]]
+                    .iter()
+                    .flat_map(|ch| ch.cgto.exponents.iter().copied())
+                    .fold(Real::INFINITY, Real::min)
+                    .recip()
+            })
+            .collect();
+        let ao_min_inv: Vec<Real> = (0..nat)
+            .map(|ao_atom| {
+                (0..basis.nsh_at[ao_atom])
+                    .filter_map(|local_shell| acp_ao_shell_cgto(basis, ao_atom, local_shell).ok())
+                    .flat_map(|cgto| cgto.exponents.iter().copied())
+                    .fold(Real::INFINITY, Real::min)
+                    .recip()
+            })
+            .collect();
+
+        let chunks = nat.min(ACP_ATOM_CHUNKS);
+        let workers = crate::parallel::thread_count(chunks, chunks, 1);
+        let parts = crate::parallel::map_chunks(chunks, workers, |chunk| {
+            let atoms = crate::parallel::chunk_range(nat, chunks, chunk);
+            let mut gradient = vec![[0.0 as Real; 3]; nat];
+            let mut sigma = [[0.0 as Real; 3]; 3];
+            let mut basis_response = vec![0.0 as Real; nat];
+            let mut active_images: Vec<([Real; 3], Real)> = Vec::with_capacity(64);
+            const MAX_PAIR: usize = MSAO[4] * MSAO[4];
+            let mut weights = [0.0; MAX_PAIR];
+
+            for aux_atom in atoms {
+                let atom_channels =
+                    &channels.list[channels.atom_start[aux_atom]..channels.atom_start[aux_atom + 1]];
+                if atom_channels.is_empty() {
+                    continue;
+                }
+                let inv_aux = aux_min_inv[aux_atom];
+                let p_aux = positions[aux_atom];
+                for ao_atom in 0..nat {
+                    let max_r2 = basis.intcut * (inv_aux + ao_min_inv[ao_atom]);
+                    let p_ao = positions[ao_atom];
+                    let dx = p_ao[0] - p_aux[0];
+                    let dy = p_ao[1] - p_aux[1];
+                    let dz = p_ao[2] - p_aux[2];
+                    active_images.clear();
+                    for image in images {
+                        let v = [dx - image[0], dy - image[1], dz - image[2]];
+                        let r2 = dot(v, v);
+                        if r2 <= max_r2 {
+                            active_images.push((v, r2));
                         }
-                        let mut weights = [0.0; MAX_PAIR];
-                        for a in 0..naux_channel {
-                            for m in 0..nao {
-                                weights[a * nao + m] = 2.0
-                                    * source.weights[aux_offset + a]
-                                    * projected[[basis.iao_sh[shell] + m, aux_offset + a]];
+                    }
+                    if active_images.is_empty() {
+                        continue;
+                    }
+                    for channel in atom_channels {
+                        let naux_channel = MSAO[channel.cgto.angular];
+                        let inv_ch = channel.cgto.exponents[0].recip();
+                        let aux_offset = channel.offset;
+                        for local_shell in 0..basis.nsh_at[ao_atom] {
+                            let shell = basis.ish_at[ao_atom] + local_shell;
+                            let ao = acp_ao_shell_cgto(basis, ao_atom, local_shell)?;
+                            let ao_min = ao
+                                .exponents
+                                .iter()
+                                .copied()
+                                .fold(Real::INFINITY, Real::min);
+                            let pair_max_r2 = basis.intcut * (inv_ch + ao_min.recip());
+                            let nao = basis.nao_sh[shell];
+                            let count = naux_channel * nao;
+                            if count > MAX_PAIR {
+                                return Err(Error::InvalidInput(
+                                    "periodic ACP response angular extent is unsupported".into(),
+                                ));
                             }
-                        }
-                        for image in images {
-                            let v = translated_difference(structure, ao_atom, aux_atom, image);
-                            let r2 = dot(v, v);
-                            if acp_cgto_pair_fully_screened(&aux, ao, r2, basis.intcut) {
-                                continue;
-                            }
-                            let g = if let Some(groups) = derivative_cgtos {
-                                let (g,b)=overlap_grad_and_right_coefficient_derivative_weighted_contract_cgto(
-                                    &aux,ao,&groups[ao_atom][local_shell],r2,&v,basis.intcut,&weights[..count])?;
-                                basis_response[ao_atom] += b;
-                                g
-                            } else {
-                                let (_, derivative) =
-                                    overlap_grad_cgto(&aux, ao, r2, &v, basis.intcut);
-                                let mut g = [0.0; 3];
-                                for d in 0..3 {
+                            let mut weights_loaded = false;
+                            for &(v, r2) in &active_images {
+                                if r2 > pair_max_r2 {
+                                    continue;
+                                }
+                                if acp_cgto_pair_fully_screened(&channel.cgto, ao, r2, basis.intcut) {
+                                    continue;
+                                }
+                                if !weights_loaded {
+                                    let iao = basis.iao_sh[shell];
                                     for a in 0..naux_channel {
+                                        let w_aux = 2.0 * source.weights[aux_offset + a];
                                         for m in 0..nao {
-                                            g[d] += weights[a * nao + m] * derivative[d][[a, m]];
+                                            weights[a * nao + m] =
+                                                w_aux * projected[[iao + m, aux_offset + a]];
                                         }
                                     }
+                                    weights_loaded = true;
                                 }
-                                g
-                            };
-                            for a in 0..3 {
-                                gradient[[ao_atom, a]] += g[a];
-                                gradient[[aux_atom, a]] -= g[a];
-                                for b in 0..3 {
-                                    sigma[[a, b]] += g[a] * v[b];
+                                let g = if let Some(groups) = derivative_cgtos {
+                                    let (g, b) = overlap_grad_and_right_coefficient_derivative_weighted_contract_cgto(
+                                        &channel.cgto,
+                                        ao,
+                                        &groups[ao_atom][local_shell],
+                                        r2,
+                                        &v,
+                                        basis.intcut,
+                                        &weights[..count],
+                                    )?;
+                                    basis_response[ao_atom] += b;
+                                    g
+                                } else {
+                                    let (_, derivative) =
+                                        overlap_grad_cgto(&channel.cgto, ao, r2, &v, basis.intcut);
+                                    let mut g = [0.0; 3];
+                                    for d in 0..3 {
+                                        for a in 0..naux_channel {
+                                            for m in 0..nao {
+                                                g[d] += weights[a * nao + m] * derivative[d][[a, m]];
+                                            }
+                                        }
+                                    }
+                                    g
+                                };
+                                for a in 0..3 {
+                                    gradient[ao_atom][a] += g[a];
+                                    gradient[aux_atom][a] -= g[a];
+                                    for b in 0..3 {
+                                        sigma[a][b] += g[a] * v[b];
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                aux_offset += naux_channel;
+            }
+            Ok::<_, Error>((gradient, sigma, basis_response))
+        })
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+
+        let mut gradient = Array2::zeros((nat, 3));
+        let mut sigma = Array2::zeros((3, 3));
+        let mut basis_response = Array1::zeros(nat);
+        for (g_part, s_part, b_part) in parts {
+            for atom in 0..nat {
+                basis_response[atom] += b_part[atom];
+                for a in 0..3 {
+                    gradient[[atom, a]] += g_part[atom][a];
+                }
+            }
+            for a in 0..3 {
+                for b in 0..3 {
+                    sigma[[a, b]] += s_part[a][b];
+                }
             }
         }
         let cn_response = source.energy_cn_derivative_from_projected(

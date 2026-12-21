@@ -395,6 +395,7 @@ impl Electrostatics {
             // long-range asymptote and therefore carry the same constants as
             // the complementary direct-space kernels.
             let (ewald_asymptote_sd, ewald_asymptote_d2) = self.periodic_ewald_asymptotes();
+            let damping = self.damping;
             let matrices = build_periodic_multipole_matrices_with_damping(
                 structure,
                 &self.reference_distances,
@@ -402,9 +403,21 @@ impl Electrostatics {
                 ewald_asymptote_sd,
                 ewald_asymptote_d2,
                 self.periodic_derivative_convention(),
-                |distance, reference_distance| {
-                    let values = self.damping.damping_values(distance, reference_distance);
-                    (values.f3, values.f5)
+                move |distance, reference_distance| {
+                    (
+                        aes_damping_value_fast(
+                            damping.k3,
+                            damping.k3s,
+                            distance,
+                            reference_distance,
+                        ),
+                        aes_damping_value_fast(
+                            damping.k5,
+                            damping.k5s,
+                            distance,
+                            reference_distance,
+                        ),
+                    )
                 },
             )?;
             *self.periodic_matrices.borrow_mut() = Some(GxtbAesPeriodicMatrixCache {
@@ -856,16 +869,25 @@ impl Electrostatics {
                 ewald_asymptote_d2,
                 derivative_convention,
                 move |distance, reference_distance| {
-                    let values = damping.damping_values(distance, reference_distance);
                     (
-                        values.f3,
+                        aes_damping_value_fast(
+                            damping.k3,
+                            damping.k3s,
+                            distance,
+                            reference_distance,
+                        ),
                         aes_damping_distance_derivative(
                             damping.k3,
                             damping.k3s,
                             distance,
                             reference_distance,
                         ),
-                        values.f5,
+                        aes_damping_value_fast(
+                            damping.k5,
+                            damping.k5s,
+                            distance,
+                            reference_distance,
+                        ),
                         aes_damping_distance_derivative(
                             damping.k5,
                             damping.k5s,
@@ -1368,10 +1390,32 @@ impl Electrostatics {
         quadrupoles: &Array2<Real>,
     ) -> Result<Option<MomentPotential>> {
         validate_finite_structure(structure)?;
-        if structure.periodic != PeriodicBoundary::None || self.fock_weights != self.energy_weights {
+        if self.fock_weights != self.energy_weights {
             return Ok(None);
         }
         let nat = self.validated_natoms(structure, charges, dipoles, quadrupoles)?;
+        if structure.periodic != PeriodicBoundary::None {
+            if self.periodic_convention != GxtbAesPeriodicConvention::Variational {
+                return Ok(None);
+            }
+            let mut potential = single_channel_potential(nat);
+            self.accumulate_periodic_ewald_potential_into(
+                structure,
+                charges,
+                dipoles,
+                quadrupoles,
+                &mut potential,
+                0,
+                nat,
+                self.fock_weights,
+            )?;
+            return Ok(Some(MomentPotential {
+                charges: charges.to_vec(),
+                dipoles: dipoles.clone(),
+                quadrupoles: quadrupoles.clone(),
+                potential,
+            }));
+        }
         let potential = self.molecular_pair_potential(
             structure,
             charges,
@@ -1501,35 +1545,135 @@ impl Electrostatics {
         nat: usize,
         weights: TermWeights,
     ) -> Result<()> {
+        let mut dip_flat = vec![0.0 as Real; 3 * nat];
+        for axis in 0..3 {
+            let base = axis * nat;
+            for atom in 0..nat {
+                dip_flat[base + atom] = dipoles[[axis, atom]];
+            }
+        }
+        let mut quad_flat = vec![0.0 as Real; 6 * nat];
+        for comp in 0..6 {
+            let base = comp * nat;
+            for atom in 0..nat {
+                quad_flat[base + atom] = quadrupoles[[comp, atom]];
+            }
+        }
+        let mut vat_add = vec![0.0 as Real; nat];
+        let mut vdp_add = vec![0.0 as Real; 3 * nat];
+        let mut vqp_add = vec![0.0 as Real; 6 * nat];
+
         self.with_periodic_matrices(structure, |matrices| {
-            for source in 0..nat {
-                for target in 0..nat {
-                    let mut charge_potential = 0.0;
+            let w_sd = weights.charge_dipole;
+            let w_dd = weights.dipole_dipole;
+            let w_sq = weights.charge_quadrupole;
+
+            // amat_sd shape: (3, nat, nat) -> contiguous over source in 0..nat
+            if w_sd != 0.0 {
+                if let Some(sd_slice) = matrices.amat_sd.as_slice() {
+                    for row in 0..3 * nat {
+                        let sd_row = &sd_slice[row * nat..(row + 1) * nat];
+                        let mut acc = 0.0;
+                        let wd = w_sd * dip_flat[row];
+                        for source in 0..nat {
+                            let sd = sd_row[source];
+                            acc += sd * charges[source];
+                            vat_add[source] += wd * sd;
+                        }
+                        vdp_add[row] += w_sd * acc;
+                    }
+                } else {
                     for axis in 0..3 {
-                        let sd = matrices.amat_sd[[axis, target, source]];
-                        potential.vdp[[axis, target, ispin]] +=
-                            weights.charge_dipole * sd * charges[source];
-                        charge_potential +=
-                            weights.charge_dipole * sd * dipoles[[axis, target]];
-                        for source_axis in 0..3 {
-                            potential.vdp[[axis, target, ispin]] += weights.dipole_dipole
-                                * matrices.amat_dd[[axis, target, source_axis, source]]
-                                * dipoles[[source_axis, source]];
+                        for target in 0..nat {
+                            let row = axis * nat + target;
+                            let wd = w_sd * dip_flat[row];
+                            let mut acc = 0.0;
+                            for source in 0..nat {
+                                let sd = matrices.amat_sd[[axis, target, source]];
+                                acc += sd * charges[source];
+                                vat_add[source] += wd * sd;
+                            }
+                            vdp_add[row] += w_sd * acc;
                         }
                     }
-                    for component in 0..6 {
-                        let sq = matrices.amat_sq[[component, target, source]];
-                        let mapped = FORTRAN_TO_INTERNAL_QPAT_INDEX[component];
-                        potential.vqp[[mapped, target, ispin]] +=
-                            weights.charge_quadrupole * sq * charges[source];
-                        charge_potential += weights.charge_quadrupole
-                            * sq
-                            * quadrupoles[[component, target]];
+                }
+            }
+
+            // amat_dd shape: (3, nat, 3, nat) -> contiguous over (source_axis, source) of length 3*nat
+            if w_dd != 0.0 {
+                let n3 = 3 * nat;
+                if let Some(dd_slice) = matrices.amat_dd.as_slice() {
+                    for row in 0..n3 {
+                        let dd_row = &dd_slice[row * n3..(row + 1) * n3];
+                        let mut acc = 0.0;
+                        for col in 0..n3 {
+                            acc += dd_row[col] * dip_flat[col];
+                        }
+                        vdp_add[row] += w_dd * acc;
                     }
-                    potential.vat[[source, ispin]] += charge_potential;
+                } else {
+                    for axis in 0..3 {
+                        for target in 0..nat {
+                            let mut acc = 0.0;
+                            for sa in 0..3 {
+                                for source in 0..nat {
+                                    acc += matrices.amat_dd[[axis, target, sa, source]]
+                                        * dip_flat[sa * nat + source];
+                                }
+                            }
+                            vdp_add[axis * nat + target] += w_dd * acc;
+                        }
+                    }
+                }
+            }
+
+            // amat_sq shape: (6, nat, nat) -> contiguous over source in 0..nat
+            if w_sq != 0.0 {
+                if let Some(sq_slice) = matrices.amat_sq.as_slice() {
+                    for row in 0..6 * nat {
+                        let sq_row = &sq_slice[row * nat..(row + 1) * nat];
+                        let mut acc = 0.0;
+                        let wq = w_sq * quad_flat[row];
+                        for source in 0..nat {
+                            let sq = sq_row[source];
+                            acc += sq * charges[source];
+                            vat_add[source] += wq * sq;
+                        }
+                        vqp_add[row] += w_sq * acc;
+                    }
+                } else {
+                    for comp in 0..6 {
+                        for target in 0..nat {
+                            let row = comp * nat + target;
+                            let wq = w_sq * quad_flat[row];
+                            let mut acc = 0.0;
+                            for source in 0..nat {
+                                let sq = matrices.amat_sq[[comp, target, source]];
+                                acc += sq * charges[source];
+                                vat_add[source] += wq * sq;
+                            }
+                            vqp_add[row] += w_sq * acc;
+                        }
+                    }
                 }
             }
         })?;
+
+        for atom in 0..nat {
+            potential.vat[[atom, ispin]] += vat_add[atom];
+        }
+        for axis in 0..3 {
+            let base = axis * nat;
+            for atom in 0..nat {
+                potential.vdp[[axis, atom, ispin]] += vdp_add[base + atom];
+            }
+        }
+        for (comp, &mapped) in FORTRAN_TO_INTERNAL_QPAT_INDEX.iter().enumerate() {
+            let base = comp * nat;
+            for atom in 0..nat {
+                potential.vqp[[mapped, atom, ispin]] += vqp_add[base + atom];
+            }
+        }
         self.higher_rank_potential(structure, dipoles, quadrupoles, potential, ispin, weights)
     }
 
@@ -2588,6 +2732,19 @@ fn aes_lattice_translations(structure: &Structure, cutoff: Real) -> Result<Array
 
 use pair::aes_damping_value;
 
+#[inline]
+fn aes_damping_value_fast(k: Real, ks: Real, distance: Real, reference_distance: Real) -> Real {
+    let arg = -ks * (distance - reference_distance);
+    if arg < -6.5 {
+        k
+    } else if arg > 6.5 {
+        0.0
+    } else {
+        0.5 * k * (1.0 - libm::erf(arg))
+    }
+}
+
+#[inline]
 fn aes_damping_distance_derivative(
     k: Real,
     ks: Real,
@@ -2595,7 +2752,11 @@ fn aes_damping_distance_derivative(
     reference_distance: Real,
 ) -> Real {
     let argument = ks * (distance - reference_distance);
-    k * ks * (-argument * argument).exp() / std::f64::consts::PI.sqrt()
+    if argument.abs() > 6.5 {
+        0.0
+    } else {
+        k * ks * (-argument * argument).exp() / std::f64::consts::PI.sqrt()
+    }
 }
 
 fn validate_damping_parameters(parameters: DampingParameters) -> Result<()> {

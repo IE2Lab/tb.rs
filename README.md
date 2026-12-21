@@ -62,4 +62,14 @@ println!("{:.9} Ha", result.total);
 
 Use `Gfn2` for GFN2-xTB and `calculation.gradient(&options)` for the gradient. The full program is `crates/tb/examples/gxtb_energy.rs`. `tb` is not on crates.io, so use it from inside this workspace.
 
+## Periodic g-xTB CPU Performance
+
+Exact-physics periodic CPU optimizations (zero approximations, machine-precision energy/gradient/stress parity) deliver a **12.3×** speedup on a 160-atom periodic liquid ethylene carbonate box (`4.91 s → 0.40 s/step`, `8.8 → 108.3 ps/day` at `dt = 0.5 fs`, `SCF tol = 1e-8`, Apple M4 Max, 10 P-cores):
+
+- **$O(N N_G)$ Ewald factorization & parallelization**: Factored reciprocal sums for periodic AES multipoles (SD/DD/SQ) and TB1/TB2 shell Coulomb into BLAS `gemm` / structure-factor passes, parallelized direct-space loops with far-field screening, replaced 5-rank AD in periodic AES DQ/QQ with direct analytic derivatives, and enabled periodic AES potential reuse between SCF energy and Fock builds.
+- **Fused periodic TB1–TB3 kernels**: Replaced four serial TB1/TB2 derivative passes with a single fused parallel sweep and replaced the serial `nsh²` TB3 derivative table with a parallel zero-table contraction.
+- **Parallel periodic ACP, reverse-mode EEQBC & H0 anisotropy**: Parallelized periodic ACP projector assembly and fixed-density response with atom-pair image pre-screening and zero-allocation `overlap_cgto_into`; replaced the serial $O(N^3)$ 3N-direction periodic EEQBC response with a single parallel $O(N^2)$ reverse-mode contraction; and parallelized the periodic H0 anisotropy field, field gradient, and local-centered multipole adjoint.
+
+See [`docs/periodic-gxtb-cpu-optimizations.md`](docs/periodic-gxtb-cpu-optimizations.md) for the full benchmark tables and detailed per-subsystem documentation.
+
 Copyright © 2026 Boyu Wu. [License and third-party terms](LICENSE).

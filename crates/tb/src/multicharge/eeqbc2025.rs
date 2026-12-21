@@ -1419,52 +1419,305 @@ impl Eeqbc2025Model {
             input.lattice,
             parameters.global.coordination_cutoff,
         )?;
-        let cn_translation_array = translations_to_array2(&cn_translations);
-        let (dcndr, dqlocdr, dcnd_l, dqlocd_l) = self.coordination_state_derivatives(
-            input.positions,
-            cn_translation_array.view(),
-            parameters,
-        )?;
         let wigner_seitz = WignerSeitzCell::new(input.positions, input.lattice, input.periodic)?;
-        let response_geometry = self.periodic_response_geometry::<false>(
+        let natoms = self.natoms();
+        let repetitions = self.periodic_capacity_repetitions(
             input.positions,
             input.lattice,
             parameters,
             &wigner_seitz,
-            cache,
         )?;
-        let natoms = self.natoms();
+        let dtrans = lattice_points_from_repetitions(input.lattice, repetitions, true);
+        let kbc = parameters.global.bond_capacity_decay;
+        let sqrt_2_over_pi = (2.0 / std::f64::consts::PI).sqrt();
+
+        let mut atom_parameters = Vec::with_capacity(natoms);
+        let mut radii = Vec::with_capacity(natoms);
+        let mut dr_dcn = Vec::with_capacity(natoms);
+        let mut diag = Vec::with_capacity(natoms);
+        for iat in 0..natoms {
+            let params = parameters.element(self.atomic_numbers[iat])?;
+            let radius = eeqbc_effective_radius(
+                params,
+                parameters.global,
+                cache.coordination_numbers[iat],
+                iat,
+            )?;
+            let eta = params.hardness + params.hardness_charge * cache.local_charges[iat];
+            let dr = -params.radius * parameters.global.radius_cn_scale
+                / params
+                    .average_coordination_number
+                    .powf(parameters.global.coordination_norm_exp);
+            atom_parameters.push(params);
+            radii.push(radius);
+            dr_dcn.push(dr);
+            diag.push(eta + sqrt_2_over_pi / radius);
+        }
+
+        // Precompute reverse-mode adjoint weights on each matrix entry:
+        // z^T (dxvec - damat q), avoiding the O(N^3) loop over 3N directions.
+        let mut d_edchi = vec![0.0 as Real; natoms];
+        for jat in 0..natoms {
+            let mut sum = 0.0;
+            for iat in 0..=natoms {
+                sum += z[iat] * cache.cmat[[iat, jat]];
+            }
+            d_edchi[jat] = sum;
+        }
+        let u_diag: Vec<Real> = (0..natoms)
+            .map(|i| z[i] * (cache.potential[i] - diag[i] * solution_slice[i]))
+            .collect();
+
+        let row_work: Vec<usize> = (0..natoms).map(|i| i + 1).collect();
+        let total_work: usize = row_work.iter().sum();
+        let chunks = crate::parallel::balanced_ranges(&row_work, 64);
+        let workers =
+            crate::parallel::thread_count(chunks.len(), total_work * dtrans.len().max(1), 1 << 10);
+
+        let partials = crate::parallel::map_dynamic(chunks, workers, |_, range| {
+            let mut loc_grad = vec![[0.0 as Real; 3]; natoms];
+            let mut loc_sigma = [[0.0 as Real; 3]; 3];
+            let mut loc_d_edr = vec![0.0 as Real; natoms];
+            let mut loc_d_edchi_sub = vec![0.0 as Real; natoms];
+
+            for iat in range {
+                let capi = atom_parameters[iat].capacitance;
+                let zi = z[iat];
+                let qi = solution_slice[iat];
+                let xi = cache.potential[iat];
+                let ui = u_diag[iat];
+                let ri = radii[iat];
+
+                for jat in 0..iat {
+                    let rvdw = eeqbc_pair_vdw_radius(
+                        self.atomic_numbers[iat],
+                        self.atomic_numbers[jat],
+                        atom_parameters[iat],
+                        atom_parameters[jat],
+                    )?;
+                    let rj = radii[jat];
+                    let gamma = 1.0 / (ri * ri + rj * rj).sqrt();
+                    let gamma3 = gamma * gamma * gamma;
+                    let image_indices = wigner_seitz.indices(jat, iat)?;
+                    let weight = 1.0 / image_indices.len() as Real;
+
+                    let w_cap = ui + u_diag[jat] - zi * cache.potential[jat] - z[jat] * xi;
+                    let w_amat = -(zi * solution_slice[jat] + z[jat] * qi);
+
+                    let mut sum_dgamma = 0.0;
+                    for &image_index in image_indices {
+                        let image = wigner_seitz.translation(image_index)?;
+                        let img = eeqbc_response_image::<false>(
+                            kbc,
+                            sub_vec(position_difference(input.positions, iat, jat), image),
+                            &dtrans,
+                            rvdw,
+                            capi,
+                            atom_parameters[jat].capacitance,
+                            gamma,
+                            weight,
+                        );
+                        let w_c = w_cap * img.weight;
+                        let w_a = w_amat * img.weight;
+                        for axis in 0..3 {
+                            let g = w_c * img.dcapacity.radial[axis] + w_a * img.damat.radial[axis];
+                            loc_grad[iat][axis] += g;
+                            loc_grad[jat][axis] -= g;
+                        }
+                        for row in 0..3 {
+                            for col in 0..3 {
+                                loc_sigma[row][col] += w_c * img.dcapacity.strain[row][col]
+                                    + w_a * img.damat.strain[row][col];
+                            }
+                        }
+                        sum_dgamma += img.weight * img.damat_dgamma;
+                    }
+                    let s_ij = w_amat * (-gamma3) * sum_dgamma;
+                    loc_d_edr[iat] += s_ij * ri;
+                    loc_d_edr[jat] += s_ij * rj;
+                }
+
+                // Self images (iat == jat): strain + dgamma + capacity subtraction from d_edchi.
+                let rvdw = eeqbc_pair_vdw_radius(
+                    self.atomic_numbers[iat],
+                    self.atomic_numbers[iat],
+                    atom_parameters[iat],
+                    atom_parameters[iat],
+                )?;
+                let gamma = 1.0 / (2.0 * ri * ri).sqrt();
+                let gamma3 = gamma * gamma * gamma;
+                let image_indices = wigner_seitz.indices(iat, iat)?;
+                let weight = 1.0 / image_indices.len() as Real;
+                let w_cap_self = -zi * diag[iat] * qi;
+                let w_amat_self = -zi * qi;
+                let mut sum_dgamma = 0.0;
+                let mut sum_cap = 0.0;
+                for &image_index in image_indices {
+                    let img = eeqbc_response_image::<false>(
+                        kbc,
+                        wigner_seitz.translation(image_index)?,
+                        &dtrans,
+                        rvdw,
+                        capi,
+                        capi,
+                        gamma,
+                        weight,
+                    );
+                    let w_c = w_cap_self * img.weight;
+                    let w_a = w_amat_self * img.weight;
+                    for row in 0..3 {
+                        for col in 0..3 {
+                            loc_sigma[row][col] += w_c * img.dcapacity.strain[row][col]
+                                + w_a * img.damat.strain[row][col];
+                        }
+                    }
+                    sum_dgamma += img.weight * img.damat_dgamma;
+                    sum_cap += img.weight * img.capacity;
+                }
+                loc_d_edr[iat] += w_amat_self * (-2.0 * ri * gamma3) * sum_dgamma;
+                loc_d_edchi_sub[iat] += zi * sum_cap;
+            }
+            Ok::<_, Error>((loc_grad, loc_sigma, loc_d_edr, loc_d_edchi_sub))
+        })
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+
         let mut gradient = Array2::<Real>::zeros((natoms, 3));
         let mut sigma = Array2::<Real>::zeros((3, 3));
-        for moved_atom in 0..natoms {
-            for cart in 0..3 {
-                let rhs = self.periodic_charge_response_rhs(
-                    &response_geometry,
-                    parameters,
-                    cache,
-                    solution_slice,
-                    dcndr.slice(s![cart, moved_atom, ..]),
-                    dqlocdr.slice(s![cart, moved_atom, ..]),
-                    EeqbcDerivativeDirection::Cartesian {
-                        atom: moved_atom,
-                        cart,
-                    },
-                )?;
-                gradient[[moved_atom, cart]] = z.dot(&rhs);
+        let mut d_edr = vec![0.0 as Real; natoms];
+        for (loc_grad, loc_sigma, loc_d_edr, loc_d_edchi_sub) in partials {
+            for atom in 0..natoms {
+                d_edr[atom] += loc_d_edr[atom];
+                d_edchi[atom] -= loc_d_edchi_sub[atom];
+                for axis in 0..3 {
+                    gradient[[atom, axis]] += loc_grad[atom][axis];
+                }
+            }
+            for row in 0..3 {
+                for col in 0..3 {
+                    sigma[[row, col]] += loc_sigma[row][col];
+                }
             }
         }
-        for row in 0..3 {
-            for col in 0..3 {
-                let rhs = self.periodic_charge_response_rhs(
-                    &response_geometry,
-                    parameters,
-                    cache,
-                    solution_slice,
-                    dcnd_l.slice(s![row, col, ..]),
-                    dqlocd_l.slice(s![row, col, ..]),
-                    EeqbcDerivativeDirection::Strain { row, col },
-                )?;
-                sigma[[row, col]] = z.dot(&rhs);
+
+        // Onsite diagonal `cmat[i,i] * ddiag[i]` contribution + chain rule to CN and qloc.
+        let mut d_edcn = vec![0.0 as Real; natoms];
+        let mut d_edqloc = vec![0.0 as Real; natoms];
+        for iat in 0..natoms {
+            let params = atom_parameters[iat];
+            let ri = radii[iat];
+            let w_diag = -z[iat] * solution_slice[iat] * cache.cmat[[iat, iat]];
+            let d_edr_tot = d_edr[iat] - w_diag * sqrt_2_over_pi / (ri * ri);
+            let d_edeta = w_diag;
+            d_edcn[iat] = d_edchi[iat] * params.electronegativity_cn + d_edr_tot * dr_dcn[iat];
+            d_edqloc[iat] =
+                d_edchi[iat] * params.electronegativity_charge + d_edeta * params.hardness_charge;
+        }
+
+        // Direct parallel reverse-mode contraction of (d_edcn, d_edqloc) against CN/qloc
+        // derivatives — avoids allocating four O(N^2) Array3 tensors and running two serial passes.
+        let cutoff2 = parameters.global.coordination_cutoff * parameters.global.coordination_cutoff;
+        let sqrt_pi = std::f64::consts::PI.sqrt();
+        let steepness = parameters.global.coordination_steepness;
+        let norm_exp = parameters.global.coordination_norm_exp;
+        let pauling: Vec<Real> = self
+            .atomic_numbers
+            .iter()
+            .map(|&z| eeqbc_normalized_pauling(z))
+            .collect();
+        let positions_vec: Vec<[Real; 3]> = (0..natoms)
+            .map(|i| [
+                input.positions[[i, 0]],
+                input.positions[[i, 1]],
+                input.positions[[i, 2]],
+            ])
+            .collect();
+        let cn_row_work: Vec<usize> = (0..natoms).map(|i| i + 1).collect();
+        let cn_total_work: usize = cn_row_work.iter().sum();
+        let cn_chunks = crate::parallel::balanced_ranges(&cn_row_work, 64);
+        let cn_workers = crate::parallel::thread_count(
+            cn_chunks.len(),
+            cn_total_work * cn_translations.len().max(1),
+            1 << 11,
+        );
+        let cn_parts = crate::parallel::map_dynamic(cn_chunks, cn_workers, |_, range| {
+            let mut loc_grad = vec![[0.0 as Real; 3]; range.end];
+            let mut loc_sigma = [[0.0 as Real; 3]; 3];
+            for iat in range {
+                let ipar = atom_parameters[iat];
+                let pi = positions_vec[iat];
+                let en_i = pauling[iat];
+                let wcn_i = d_edcn[iat];
+                let wq_i = d_edqloc[iat];
+                for jat in 0..=iat {
+                    let jpar = atom_parameters[jat];
+                    let pj = positions_vec[jat];
+                    let den = pauling[jat] - en_i;
+                    let w_total = if iat == jat {
+                        wcn_i + wq_i * den
+                    } else {
+                        (wcn_i + d_edcn[jat]) + (wq_i - d_edqloc[jat]) * den
+                    };
+                    if w_total == 0.0 {
+                        continue;
+                    }
+                    let covalent_radius = ipar.covalent_radius + jpar.covalent_radius;
+                    let covalent_scale = covalent_radius.powf(norm_exp);
+                    let pref = -steepness / (sqrt_pi * covalent_scale);
+                    let inv_scale = -steepness / covalent_scale;
+                    let dx = pi[0] - pj[0];
+                    let dy = pi[1] - pj[1];
+                    let dz = pi[2] - pj[2];
+                    for &t in &cn_translations {
+                        let vx = dx - t[0];
+                        let vy = dy - t[1];
+                        let vz = dz - t[2];
+                        let r2 = vx * vx + vy * vy + vz * vz;
+                        if r2 > cutoff2 || r2 < SELF_DISTANCE_EPS2 {
+                            continue;
+                        }
+                        let distance = r2.sqrt();
+                        let arg = inv_scale * (distance - covalent_radius);
+                        let arg2 = arg * arg;
+                        if arg2 > 50.0 {
+                            continue;
+                        }
+                        let radial = w_total * pref * (-arg2).exp() / distance;
+                        let gx = radial * vx;
+                        let gy = radial * vy;
+                        let gz = radial * vz;
+                        if iat != jat {
+                            loc_grad[iat][0] += gx;
+                            loc_grad[iat][1] += gy;
+                            loc_grad[iat][2] += gz;
+                            loc_grad[jat][0] -= gx;
+                            loc_grad[jat][1] -= gy;
+                            loc_grad[jat][2] -= gz;
+                        }
+                        loc_sigma[0][0] += gx * vx;
+                        loc_sigma[0][1] += gx * vy;
+                        loc_sigma[0][2] += gx * vz;
+                        loc_sigma[1][0] += gy * vx;
+                        loc_sigma[1][1] += gy * vy;
+                        loc_sigma[1][2] += gy * vz;
+                        loc_sigma[2][0] += gz * vx;
+                        loc_sigma[2][1] += gz * vy;
+                        loc_sigma[2][2] += gz * vz;
+                    }
+                }
+            }
+            (loc_grad, loc_sigma)
+        });
+        for (loc_grad, loc_sigma) in cn_parts {
+            for (atom, row) in loc_grad.iter().enumerate() {
+                for cart in 0..3 {
+                    gradient[[atom, cart]] += row[cart];
+                }
+            }
+            for row in 0..3 {
+                for col in 0..3 {
+                    sigma[[row, col]] += loc_sigma[row][col];
+                }
             }
         }
         Ok(Eeqbc2025ContractedChargeDerivatives {
@@ -1522,117 +1775,122 @@ impl Eeqbc2025Model {
         }
         xtmp[natoms] = total_charge;
 
-        for iat in 0..natoms {
-            let capi = atom_parameters[iat].capacitance;
-            for jat in 0..iat {
-                let capj = atom_parameters[jat].capacitance;
+        let kbc = parameters.global.bond_capacity_decay;
+        let row_work: Vec<usize> = (0..natoms).map(|i| i + 1).collect();
+        let total_work: usize = row_work.iter().sum();
+        let chunks = crate::parallel::balanced_ranges(&row_work, 64);
+        let workers =
+            crate::parallel::thread_count(chunks.len(), total_work * dtrans.len().max(1), 1 << 10);
+
+        let eval_cap_amat =
+            |disp: [Real; 3], gam: Real, rvdw: Real, capi: Real, capj: Real| -> (Real, Real) {
+                let prefactor = (capi * capj).sqrt();
+                let r_max = rvdw * (1.0 + 7.0 / kbc);
+                let r_max2 = r_max * r_max;
+                let mut cap = 0.0;
+                let mut amat = 0.0;
+                for &t in &dtrans {
+                    let vx = disp[0] + t[0];
+                    let vy = disp[1] + t[1];
+                    let vz = disp[2] + t[2];
+                    let r2 = vx * vx + vy * vy + vz * vz;
+                    if r2 < EEQBC_EPS * EEQBC_EPS || r2 > r_max2 {
+                        continue;
+                    }
+                    let r = r2.sqrt();
+                    let arg = -kbc * (r - rvdw) / rvdw;
+                    let c = if arg > 7.0 {
+                        prefactor
+                    } else {
+                        0.5 * prefactor * (1.0 + libm::erf(arg))
+                    };
+                    cap += c;
+                    amat -= c * libm::erf(gam * r) / r;
+                }
+                (cap, amat)
+            };
+
+        let pair_parts = crate::parallel::map_dynamic(chunks, workers, |_, range| {
+            let mut off_pairs: Vec<(usize, usize, Real, Real)> = Vec::new();
+            let mut diag_c_add = vec![0.0 as Real; natoms];
+            let mut self_results: Vec<(usize, Real, Real)> = Vec::with_capacity(range.len());
+
+            for iat in range {
+                let capi = atom_parameters[iat].capacitance;
+                let ri = radii[iat];
+                for jat in 0..iat {
+                    let capj = atom_parameters[jat].capacitance;
+                    let rvdw = eeqbc_pair_vdw_radius(
+                        self.atomic_numbers[iat],
+                        self.atomic_numbers[jat],
+                        atom_parameters[iat],
+                        atom_parameters[jat],
+                    )?;
+                    let gam = 1.0 / (ri * ri + radii[jat] * radii[jat]).sqrt();
+                    let image_indices = wigner_seitz.indices(jat, iat)?;
+                    let image_weight = 1.0 / image_indices.len() as Real;
+                    let mut cap_sum = 0.0;
+                    let mut amat_sum = 0.0;
+                    for &image_index in image_indices {
+                        let image = wigner_seitz.translation(image_index)?;
+                        let disp = sub_vec(position_difference(positions, iat, jat), image);
+                        let (c, a) = eval_cap_amat(disp, gam, rvdw, capi, capj);
+                        cap_sum += c * image_weight;
+                        amat_sum += a * image_weight;
+                    }
+                    if cap_sum != 0.0 || amat_sum != 0.0 {
+                        off_pairs.push((iat, jat, cap_sum, amat_sum));
+                        diag_c_add[iat] += cap_sum;
+                        diag_c_add[jat] += cap_sum;
+                    }
+                }
+
+                let gam = 1.0 / (2.0 * ri * ri).sqrt();
                 let rvdw = eeqbc_pair_vdw_radius(
                     self.atomic_numbers[iat],
-                    self.atomic_numbers[jat],
+                    self.atomic_numbers[iat],
                     atom_parameters[iat],
-                    atom_parameters[jat],
+                    atom_parameters[iat],
                 )?;
-                let image_indices = wigner_seitz.indices(jat, iat)?;
+                let image_indices = wigner_seitz.indices(iat, iat)?;
                 let image_weight = 1.0 / image_indices.len() as Real;
-
+                let mut self_cap = 0.0;
+                let mut self_amat = 0.0;
                 for &image_index in image_indices {
-                    let image = wigner_seitz.translation(image_index)?;
-                    let vec = sub_vec(position_difference(positions, iat, jat), image);
-                    let capacity = eeqbc_bond_capacity_dir(
-                        parameters.global.bond_capacity_decay,
-                        vec,
-                        &dtrans,
-                        rvdw,
-                        capi,
-                        capj,
-                    );
-                    let weighted = capacity * image_weight;
-                    cache.cmat[[jat, iat]] -= weighted;
-                    cache.cmat[[iat, jat]] -= weighted;
-                    cache.cmat[[iat, iat]] += weighted;
-                    cache.cmat[[jat, jat]] += weighted;
+                    let vec = wigner_seitz.translation(image_index)?;
+                    let (c, a) = eval_cap_amat(vec, gam, rvdw, capi, capi);
+                    self_cap += c * image_weight;
+                    self_amat += a * image_weight;
                 }
+                self_results.push((iat, self_cap, self_amat));
             }
+            Ok::<_, Error>((off_pairs, diag_c_add, self_results))
+        })
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
 
-            let rvdw = eeqbc_pair_vdw_radius(
-                self.atomic_numbers[iat],
-                self.atomic_numbers[iat],
-                atom_parameters[iat],
-                atom_parameters[iat],
-            )?;
-            let image_indices = wigner_seitz.indices(iat, iat)?;
-            let image_weight = 1.0 / image_indices.len() as Real;
-            for &image_index in image_indices {
-                let vec = wigner_seitz.translation(image_index)?;
-                let capacity = eeqbc_bond_capacity_dir(
-                    parameters.global.bond_capacity_decay,
-                    vec,
-                    &dtrans,
-                    rvdw,
-                    capi,
-                    capi,
-                );
-                cache.cmat[[iat, iat]] += capacity * image_weight;
+        let mut self_caps = vec![0.0 as Real; natoms];
+        for (off_pairs, diag_c_add, self_results) in pair_parts {
+            for (iat, jat, cap_w, amat_w) in off_pairs {
+                cache.cmat[[jat, iat]] -= cap_w;
+                cache.cmat[[iat, jat]] -= cap_w;
+                cache.amat[[jat, iat]] += amat_w;
+                cache.amat[[iat, jat]] += amat_w;
+            }
+            for (iat, &add) in diag_c_add.iter().enumerate() {
+                cache.cmat[[iat, iat]] += add;
+            }
+            for (iat, self_cap, self_amat) in self_results {
+                cache.cmat[[iat, iat]] += self_cap;
+                cache.amat[[iat, iat]] += self_amat;
+                self_caps[iat] = self_cap;
             }
         }
         cache.cmat[[natoms, natoms]] = 1.0;
 
+        let sqrt_2_over_pi = (2.0 / std::f64::consts::PI).sqrt();
         for iat in 0..natoms {
-            let capi = atom_parameters[iat].capacitance;
-            for jat in 0..iat {
-                let capj = atom_parameters[jat].capacitance;
-                let rvdw = eeqbc_pair_vdw_radius(
-                    self.atomic_numbers[iat],
-                    self.atomic_numbers[jat],
-                    atom_parameters[iat],
-                    atom_parameters[jat],
-                )?;
-                let gam = 1.0 / (radii[iat] * radii[iat] + radii[jat] * radii[jat]).sqrt();
-                let image_indices = wigner_seitz.indices(jat, iat)?;
-                let image_weight = 1.0 / image_indices.len() as Real;
-
-                for &image_index in image_indices {
-                    let image = wigner_seitz.translation(image_index)?;
-                    let vec = add_vec(position_difference(positions, jat, iat), image);
-                    let amat = eeqbc_amat_dir_3d(
-                        vec,
-                        gam,
-                        &dtrans,
-                        parameters.global.bond_capacity_decay,
-                        rvdw,
-                        capi,
-                        capj,
-                    );
-                    let weighted = amat * image_weight;
-                    cache.amat[[jat, iat]] += weighted;
-                    cache.amat[[iat, jat]] += weighted;
-                }
-            }
-
-            let gam = 1.0 / (2.0 * radii[iat] * radii[iat]).sqrt();
-            let rvdw = eeqbc_pair_vdw_radius(
-                self.atomic_numbers[iat],
-                self.atomic_numbers[iat],
-                atom_parameters[iat],
-                atom_parameters[iat],
-            )?;
-            let image_indices = wigner_seitz.indices(iat, iat)?;
-            let image_weight = 1.0 / image_indices.len() as Real;
-            for &image_index in image_indices {
-                let vec = wigner_seitz.translation(image_index)?;
-                let amat = eeqbc_amat_dir_3d(
-                    vec,
-                    gam,
-                    &dtrans,
-                    parameters.global.bond_capacity_decay,
-                    rvdw,
-                    capi,
-                    capi,
-                );
-                cache.amat[[iat, iat]] += amat * image_weight;
-            }
-
-            let diag = hardness[iat] + (2.0 / std::f64::consts::PI).sqrt() / radii[iat];
+            let diag = hardness[iat] + sqrt_2_over_pi / radii[iat];
             cache.amat[[iat, iat]] += cache.cmat[[iat, iat]] * diag + 1.0;
         }
 
@@ -1649,29 +1907,8 @@ impl Eeqbc2025Model {
             }
             cache.xvec[iat] = value;
         }
-
         for iat in 0..natoms {
-            let capi = atom_parameters[iat].capacitance;
-            let rvdw = eeqbc_pair_vdw_radius(
-                self.atomic_numbers[iat],
-                self.atomic_numbers[iat],
-                atom_parameters[iat],
-                atom_parameters[iat],
-            )?;
-            let image_indices = wigner_seitz.indices(iat, iat)?;
-            let image_weight = 1.0 / image_indices.len() as Real;
-            for &image_index in image_indices {
-                let vec = wigner_seitz.translation(image_index)?;
-                let capacity = eeqbc_bond_capacity_dir(
-                    parameters.global.bond_capacity_decay,
-                    vec,
-                    &dtrans,
-                    rvdw,
-                    capi,
-                    capi,
-                );
-                cache.xvec[iat] -= image_weight * capacity * xtmp[iat];
-            }
+            cache.xvec[iat] -= self_caps[iat] * xtmp[iat];
         }
 
         Ok(())
@@ -2511,6 +2748,8 @@ fn eeqbc_response_image<const SECOND: bool>(
 ) -> EeqbcResponseImage {
     let prefactor = (capacitance_i * capacitance_j).sqrt();
     let sqrt_pi = std::f64::consts::PI.sqrt();
+    let r_max = vdw_radius * (1.0 + 7.0 / kbc);
+    let r_max2 = r_max * r_max;
     let mut image = EeqbcResponseImage {
         weight,
         curvature: SECOND.then(|| Box::new(EeqbcResponseImageCurvature::default())),
@@ -2518,10 +2757,11 @@ fn eeqbc_response_image<const SECOND: bool>(
     };
     for &translation in translations {
         let vec = add_vec(displacement, translation);
-        let distance = norm(vec);
-        if distance < EEQBC_EPS {
+        let r2 = vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2];
+        if r2 < EEQBC_EPS * EEQBC_EPS || r2 > r_max2 {
             continue;
         }
+        let distance = r2.sqrt();
         let argument = -kbc * (distance - vdw_radius) / vdw_radius;
         let capacity = 0.5 * prefactor * (1.0 + libm::erf(argument));
         let dc_dr = -prefactor * kbc / (sqrt_pi * vdw_radius) * (-(argument * argument)).exp();
@@ -3146,37 +3386,6 @@ fn add_scaled_lattice_column(
     }
 }
 
-fn eeqbc_pair_capacity(
-    kbc: Real,
-    distance: Real,
-    vdw_radius: Real,
-    capacitance_i: Real,
-    capacitance_j: Real,
-) -> Real {
-    let argument = -kbc * (distance - vdw_radius) / vdw_radius;
-    0.5 * (capacitance_i * capacitance_j).sqrt() * (1.0 + libm::erf(argument))
-}
-
-fn eeqbc_bond_capacity_dir(
-    kbc: Real,
-    displacement: [Real; 3],
-    translations: &[[Real; 3]],
-    vdw_radius: Real,
-    capacitance_i: Real,
-    capacitance_j: Real,
-) -> Real {
-    let mut capacity = 0.0;
-    for &translation in translations {
-        let vec = add_vec(displacement, translation);
-        let distance = norm(vec);
-        if distance < EEQBC_EPS {
-            continue;
-        }
-        capacity += eeqbc_pair_capacity(kbc, distance, vdw_radius, capacitance_i, capacitance_j);
-    }
-    capacity
-}
-
 #[allow(clippy::too_many_arguments)]
 fn eeqbc_bond_capacity_dir_derivative(
     kbc: Real,
@@ -3203,28 +3412,6 @@ fn eeqbc_bond_capacity_dir_derivative(
             dc_dr * periodic_distance_derivative(vec, distance, direction, coordinate_atoms);
     }
     derivative
-}
-
-fn eeqbc_amat_dir_3d(
-    displacement: [Real; 3],
-    gamma: Real,
-    translations: &[[Real; 3]],
-    kbc: Real,
-    vdw_radius: Real,
-    capacitance_i: Real,
-    capacitance_j: Real,
-) -> Real {
-    let mut amat = 0.0;
-    for &translation in translations {
-        let vec = add_vec(displacement, translation);
-        let distance = norm(vec);
-        if distance < EEQBC_EPS {
-            continue;
-        }
-        let capacity = eeqbc_pair_capacity(kbc, distance, vdw_radius, capacitance_i, capacitance_j);
-        amat -= capacity * libm::erf(gamma * distance) / distance;
-    }
-    amat
 }
 
 #[allow(clippy::too_many_arguments)]
