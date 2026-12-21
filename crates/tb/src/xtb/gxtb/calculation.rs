@@ -13,7 +13,7 @@ mod fock_response;
 mod restart;
 #[cfg(test)]
 mod restart_tests;
-use restart::IndependentState;
+use restart::{IndependentState, MdExtrapolationHistory};
 pub use restart::GxtbImageRestart;
 pub use fock_response::{
     GxtbExchangeMixedDerivative, GxtbFockResponse, GxtbPotentialAndExchangeMixedDerivative,
@@ -94,6 +94,7 @@ pub struct GxtbCalculation {
     solve_generation: u64,
     independent_reference: Option<IndependentState>,
     independent_restore: bool,
+    md_history: MdExtrapolationHistory,
     periodic: Option<super::GxtbPeriodicCalculation>,
 }
 
@@ -242,6 +243,7 @@ impl GxtbCalculation {
             solve_generation: 0,
             independent_reference: None,
             independent_restore: false,
+            md_history: MdExtrapolationHistory::default(),
             periodic: None,
         }
     }
@@ -528,6 +530,7 @@ impl GxtbCalculation {
             .store(false, std::sync::atomic::Ordering::Relaxed);
         self.solve_generation = self.solve_generation.saturating_add(1);
         let options = self.options(options);
+        let was_independent = self.independent_restore;
         let (mut state, resident_restart) = self.take_evaluation_state()?;
         self.work.defer_resident_state = true;
         self.work.resident_restart = resident_restart;
@@ -549,6 +552,11 @@ impl GxtbCalculation {
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
         } else if result.is_ok() {
+            if !was_independent && result.as_ref().is_ok_and(|e| e.convergence.converged) {
+                if let Some(solved) = state.as_ref() {
+                    self.md_history.record(&self.system.structure, solved);
+                }
+            }
             self.retain_solved_state(state, &options);
         } else if !resident_restart {
             self.state = state.map(OnceLock::from).unwrap_or_default();
@@ -624,6 +632,7 @@ impl GxtbCalculation {
             .store(false, std::sync::atomic::Ordering::Relaxed);
         self.solve_generation = self.solve_generation.saturating_add(1);
         let options = self.options(options);
+        let was_independent = self.independent_restore;
         let (mut state, resident_restart) = self.take_evaluation_state()?;
         self.work.defer_resident_state = true;
         self.work.resident_restart = resident_restart;
@@ -645,6 +654,11 @@ impl GxtbCalculation {
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
         } else if result.is_ok() {
+            if !was_independent && result.as_ref().is_ok_and(|g| g.energy.convergence.converged) {
+                if let Some(solved) = state.as_ref() {
+                    self.md_history.record(&self.system.structure, solved);
+                }
+            }
             self.retain_solved_state(state, &options);
         } else if !resident_restart {
             self.state = state.map(OnceLock::from).unwrap_or_default();
@@ -1345,6 +1359,7 @@ impl GxtbCalculation {
     /// swaps the flipped AO density blocks directly on-device without host matrix readback.
     pub fn flip_atom_spins(&mut self, atoms: &[usize]) -> Result<()> {
         self.require_gamma_state()?;
+        self.md_history.clear();
         #[cfg(feature = "webgpu")]
         if self.state.get().is_none() && !self.orbitals_deferred() {
             let mut pending = self
@@ -1522,6 +1537,7 @@ impl GxtbCalculation {
     /// transactional import, edit an exported state and use [`Self::replace_state`].
     pub fn state_mut(&mut self) -> Result<Option<&mut ElectronicState>> {
         self.end_independent_evaluations();
+        self.md_history.clear();
         self.diagnostics_valid
             .store(false, std::sync::atomic::Ordering::Relaxed);
         *self
@@ -1542,6 +1558,7 @@ impl GxtbCalculation {
             .store(false, std::sync::atomic::Ordering::Relaxed);
         validate_state(&state, &self.system.basis, &self.system.structure)?;
         self.end_independent_evaluations();
+        self.md_history.clear();
         self.state = OnceLock::from(state);
         *self
             .pending_state
@@ -1564,6 +1581,7 @@ impl GxtbCalculation {
     /// Materializes pending device matrices first and returns any readback error.
     pub fn take_state(&mut self) -> Result<ElectronicState> {
         self.end_independent_evaluations();
+        self.md_history.clear();
         self.diagnostics_valid
             .store(false, std::sync::atomic::Ordering::Relaxed);
         *self
@@ -1579,6 +1597,7 @@ impl GxtbCalculation {
     /// Drop the restart state and retain prepared geometry and reusable work.
     pub fn reset_state(&mut self) {
         self.end_independent_evaluations();
+        self.md_history.clear();
         if let Some(periodic) = &mut self.periodic {
             periodic.reset_state();
         }
@@ -1605,6 +1624,7 @@ impl GxtbCalculation {
     /// operation, while the electronic state remains available as a restart guess.
     pub fn add_interaction(&mut self, interaction: Box<dyn InteractionType>) {
         self.end_independent_evaluations();
+        self.md_history.clear();
         self.diagnostics_valid
             .store(false, std::sync::atomic::Ordering::Relaxed);
         *self

@@ -1632,98 +1632,161 @@ pub(crate) fn compute_multipole_fused_local_centered_vector_field_adjoint(
     };
 
     let cutoff = basis.realspace_cutoff(None);
+    let cutoff2 = cutoff * cutoff;
+    let self_tol = AdjacencyList::epsilon_at(cutoff2).max(Real::EPSILON);
     let intcut = basis.intcut;
-    let mut translations_arr = Array2::zeros((3, translations.len().max(1)));
-    for (itr, tr) in translations.iter().enumerate() {
-        translations_arr[[0, itr]] = tr[0];
-        translations_arr[[1, itr]] = tr[1];
-        translations_arr[[2, itr]] = tr[2];
-    }
-    let adjacency = AdjacencyList::from_structure_with_cartesian_translations(
-        structure,
-        &translations_arr,
-        cutoff,
-        false,
-    );
     let ntypes = basis.nsh_id.len();
-    let row_work: Vec<usize> = (0..nat)
+    let positions: Vec<[Real; 3]> = structure
+        .positions
+        .iter()
+        .map(|p| [p.x, p.y, p.z])
+        .collect();
+    let atom_inv_min_exp: Vec<Real> = (0..nat)
         .map(|iat| {
-            let count = adjacency.inl()[iat + 1] - adjacency.inl()[iat];
-            (count * basis.nsh_at[iat]).max(1)
+            let is = basis.ish_at[iat];
+            let mut min_exp = Real::INFINITY;
+            for ish in 0..basis.nsh_at[iat] {
+                let i_shell = is + ish;
+                let i_type = basis.sh2type[i_shell];
+                if let Some(cgto) = basis
+                    .cgtos
+                    .get(ish * ntypes + i_type)
+                    .and_then(|shell| shell.first())
+                {
+                    for &e in cgto.exponents.iter().take(cgto.nprim) {
+                        if e < min_exp {
+                            min_exp = e;
+                        }
+                    }
+                }
+            }
+            min_exp.recip()
         })
+        .collect();
+
+    let ntrans = translations.len().max(1);
+    let row_work: Vec<usize> = (0..nat)
+        .map(|iat| ((iat + 1) * basis.nsh_at[iat] * ntrans).max(1))
         .collect();
     let total_work: usize = row_work.iter().sum();
     let chunks = crate::parallel::balanced_ranges(&row_work, 64);
-    let workers = crate::parallel::thread_count(chunks.len(), total_work, 32);
+    let workers = crate::parallel::thread_count(chunks.len(), total_work, 1 << 12);
 
     let parts: Vec<Vec<[Real; 3]>> = crate::parallel::map_dynamic(chunks, workers, |_, range| {
         let mut loc_adjoint = vec![[0.0 as Real; 3]; nat];
-        let mut workspace = MultipoleCgtoWorkspace::default();
         let vec0 = [0.0, 0.0, 0.0];
+        let mut pair_images: Vec<([Real; 3], Real)> = Vec::with_capacity(64);
+        const MAX_SPH_PAIR: usize =
+            ::integral::tblite::overlap::MSAO[4] * ::integral::tblite::overlap::MSAO[4];
+        let mut sphr_weights = [0.0 as Real; MAX_SPH_PAIR];
 
         for iat in range {
             let is = basis.ish_at[iat];
             let nsh_i = basis.nsh_at[iat];
-            let pos_i = structure.positions[iat];
-            let start = adjacency.inl()[iat];
-            let end = adjacency.inl()[iat + 1];
+            let pi = positions[iat];
+            let inv_min_i = atom_inv_min_exp[iat];
 
-            for idx in start..end {
-                let jat = adjacency.nlat()[idx];
-                let itr = adjacency.nltr()[idx];
-                let js = basis.ish_at[jat];
-                let nsh_j = basis.nsh_at[jat];
-                let pos_j = structure.positions[jat];
-                let vec = [
-                    pos_i[0] - pos_j[0] - translations_arr[[0, itr]],
-                    pos_i[1] - pos_j[1] - translations_arr[[1, itr]],
-                    pos_i[2] - pos_j[2] - translations_arr[[2, itr]],
-                ];
-                let r2 = vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2];
-                if r2 <= Real::EPSILON {
+            for jat in 0..=iat {
+                let pj = positions[jat];
+                let atom_max_r2 = cutoff2.min(intcut * (inv_min_i + atom_inv_min_exp[jat]));
+                let dx0 = pi[0] - pj[0];
+                let dy0 = pi[1] - pj[1];
+                let dz0 = pi[2] - pj[2];
+                pair_images.clear();
+                for &tr in &translations {
+                    let vec = [dx0 - tr[0], dy0 - tr[1], dz0 - tr[2]];
+                    let r2 = vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2];
+                    if r2 > self_tol && r2 <= atom_max_r2 {
+                        pair_images.push((vec, r2));
+                    }
+                }
+                if pair_images.is_empty() {
                     continue;
                 }
+                let js = basis.ish_at[jat];
+                let nsh_j = basis.nsh_at[jat];
 
                 for ish in 0..nsh_i {
                     let i_shell = is + ish;
                     let i_type = basis.sh2type[i_shell];
                     let ii = basis.iao_sh[i_shell];
+                    let nao_i = basis.nao_sh[i_shell];
                     let cgto_i = basis
                         .cgtos
                         .get(ish * ntypes + i_type)
                         .and_then(|shell| shell.first())
                         .expect("basis internal CGTO missing");
+                    let min_exp_i = cgto_i
+                        .exponents
+                        .iter()
+                        .take(cgto_i.nprim)
+                        .copied()
+                        .fold(Real::INFINITY, Real::min);
 
                     for jsh in 0..nsh_j {
                         let j_shell = js + jsh;
                         let j_type = basis.sh2type[j_shell];
                         let jj = basis.iao_sh[j_shell];
+                        let nao_j = basis.nao_sh[j_shell];
                         let cgto_j = basis
                             .cgtos
                             .get(jsh * ntypes + j_type)
                             .and_then(|shell| shell.first())
                             .expect("basis internal CGTO missing");
+                        let min_exp_j = cgto_j
+                            .exponents
+                            .iter()
+                            .take(cgto_j.nprim)
+                            .copied()
+                            .fold(Real::INFINITY, Real::min);
+                        let max_r2 = intcut * (min_exp_i.recip() + min_exp_j.recip());
 
-                        multipole_cgto_into(cgto_j, cgto_i, r2, &vec, intcut, &mut workspace);
-                        let s_block = &workspace.overlap;
-                        let d_block = &workspace.dipole;
-                        let (nao_j, nao_i) = s_block.dim();
-                        for iao in 0..nao_i {
-                            let col = ii + iao;
-                            for jao in 0..nao_j {
-                                let row = jj + jao;
-                                let mut weight = density[[row, col]];
-                                if iat != jat {
-                                    weight += density[[col, row]];
+                        let mut precomputed: Option<
+                            ::integral::tblite::overlap::PrecomputedOverlapCartWeights,
+                        > = None;
+                        for &(vec, r2) in &pair_images {
+                            if r2 > max_r2 {
+                                continue;
+                            }
+                            let cart_weights = match precomputed.as_ref() {
+                                Some(w) => w,
+                                None => {
+                                    let count = nao_j * nao_i;
+                                    for jao in 0..nao_j {
+                                        let row = jj + jao;
+                                        for iao in 0..nao_i {
+                                            let col = ii + iao;
+                                            let mut w = density[[row, col]];
+                                            if iat != jat {
+                                                w += density[[col, row]];
+                                            }
+                                            sphr_weights[jao * nao_i + iao] = 0.5 * w;
+                                        }
+                                    }
+                                    let built = ::integral::tblite::overlap::PrecomputedOverlapCartWeights::from_spherical(
+                                        cgto_j.angular,
+                                        cgto_i.angular,
+                                        &sphr_weights[..count],
+                                    )
+                                    .expect("supported angular momentum for local-centered dipole adjoint");
+                                    precomputed.insert(built)
                                 }
-                                let half_w = 0.5 * weight;
-                                let s = s_block[[jao, iao]];
-                                for component in 0..3 {
-                                    let di_c = d_block[component][[jao, iao]];
-                                    let dj_c = di_c + vec[component] * s;
-                                    loc_adjoint[iat][component] -= half_w * di_c;
-                                    loc_adjoint[jat][component] -= half_w * dj_c;
-                                }
+                            };
+                            if cart_weights.is_empty() {
+                                break;
+                            }
+                            let (s_dot, d_dot) = ::integral::tblite::dipole::dipole_precomputed_weighted_contract_cgto(
+                                cgto_j,
+                                cgto_i,
+                                r2,
+                                &vec,
+                                intcut,
+                                cart_weights,
+                            );
+                            for component in 0..3 {
+                                loc_adjoint[iat][component] -= d_dot[component];
+                                loc_adjoint[jat][component] -=
+                                    d_dot[component] + vec[component] * s_dot;
                             }
                         }
                     }
@@ -1735,6 +1798,7 @@ pub(crate) fn compute_multipole_fused_local_centered_vector_field_adjoint(
                 let ish = is + local_ish;
                 let i_type = basis.sh2type[ish];
                 let ii = basis.iao_sh[ish];
+                let nao_i = basis.nao_sh[ish];
                 let cgto_i = basis
                     .cgtos
                     .get(local_ish * ntypes + i_type)
@@ -1745,27 +1809,42 @@ pub(crate) fn compute_multipole_fused_local_centered_vector_field_adjoint(
                     let jsh = is + local_jsh;
                     let j_type = basis.sh2type[jsh];
                     let jj = basis.iao_sh[jsh];
+                    let nao_j = basis.nao_sh[jsh];
                     let cgto_j = basis
                         .cgtos
                         .get(local_jsh * ntypes + j_type)
                         .and_then(|shell| shell.first())
                         .expect("basis internal CGTO missing");
 
-                    multipole_cgto_into(cgto_j, cgto_i, 0.0, &vec0, intcut, &mut workspace);
-                    let d_block = &workspace.dipole;
-                    let (nao_j, nao_i) = workspace.overlap.dim();
-                    for iao in 0..nao_i {
-                        let col = ii + iao;
-                        for jao in 0..nao_j {
-                            let row = jj + jao;
+                    let count = nao_j * nao_i;
+                    for jao in 0..nao_j {
+                        let row = jj + jao;
+                        for iao in 0..nao_i {
+                            let col = ii + iao;
                             let mut weight = density[[row, col]];
                             if local_ish != local_jsh {
                                 weight += density[[col, row]];
                             }
-                            for component in 0..3 {
-                                loc_adjoint[iat][component] -=
-                                    weight * d_block[component][[jao, iao]];
-                            }
+                            sphr_weights[jao * nao_i + iao] = weight;
+                        }
+                    }
+                    let cart_weights = ::integral::tblite::overlap::PrecomputedOverlapCartWeights::from_spherical(
+                        cgto_j.angular,
+                        cgto_i.angular,
+                        &sphr_weights[..count],
+                    )
+                    .expect("supported angular momentum for onsite dipole adjoint");
+                    if !cart_weights.is_empty() {
+                        let (_, d_dot) = ::integral::tblite::dipole::dipole_precomputed_weighted_contract_cgto(
+                            cgto_j,
+                            cgto_i,
+                            0.0,
+                            &vec0,
+                            intcut,
+                            &cart_weights,
+                        );
+                        for component in 0..3 {
+                            loc_adjoint[iat][component] -= d_dot[component];
                         }
                     }
                 }

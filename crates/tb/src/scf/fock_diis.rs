@@ -311,6 +311,7 @@ pub(crate) struct FockDiisMixer {
     last_coefficients: Option<Array1<f64>>,
     last_coefficients_accepted: bool,
     periodic_pulay: Option<ScfGxtbPeriodicPulay>,
+    warm_restart: bool,
 }
 
 impl FockDiisMixer {
@@ -344,6 +345,7 @@ impl FockDiisMixer {
             last_coefficients: None,
             last_coefficients_accepted: false,
             periodic_pulay: None,
+            warm_restart: false,
         }
     }
 
@@ -359,10 +361,18 @@ impl FockDiisMixer {
         self.coefficient_solver.reset();
         self.last_coefficients = None;
         self.last_coefficients_accepted = false;
+        self.warm_restart = false;
     }
 
     pub(crate) fn from_policy(nao: usize, nspin: usize, policy: &GxtbScfPolicy) -> Self {
         Self::new(nao, nspin, FockDiisSettings::from_policy(policy))
+    }
+
+    /// Enable fast warm-restart DIIS startup when resuming from a close restart
+    /// density (e.g. consecutive MD steps). Automatically falls back to the
+    /// standard damped startup if the cycle-2 Fock residual is not small.
+    pub(crate) fn set_warm_restart(&mut self, warm_restart: bool) {
+        self.warm_restart = warm_restart;
     }
 
     /// Changing the iteration policy invalidates the old extrapolation history.
@@ -475,9 +485,14 @@ impl FockDiisMixer {
             return Ok(false);
         }
         let one_based_cycle = zero_based_cycle + 1;
+        let effective_first_history_cycle = if self.warm_restart {
+            self.settings.first_history_cycle.min(2)
+        } else {
+            self.settings.first_history_cycle
+        };
         // One pass forms the residual, its norm and the committed history
         // entries straight from the Fock rows.
-        let slot = (one_based_cycle >= self.settings.first_history_cycle)
+        let slot = (one_based_cycle >= effective_first_history_cycle)
             .then(|| self.history_slot());
         let (fock_copy, error_copy) = match slot {
             Some(slot) => (Some(&mut self.raw_focks[slot]), Some(&mut self.errors[slot])),
@@ -493,13 +508,32 @@ impl FockDiisMixer {
         )?;
         self.has_latest_error = true;
 
-        let startup = one_based_cycle < self.settings.start_cycle;
+        if self.warm_restart && one_based_cycle == 2 {
+            let rms = self.latest_error_rmsd().unwrap_or(f64::INFINITY);
+            if !rms.is_finite() || rms >= 1.0e-2 {
+                self.warm_restart = false;
+                if slot.is_some() && one_based_cycle < self.settings.first_history_cycle {
+                    self.history_len = self.history_len.saturating_sub(1);
+                }
+            }
+        }
+
+        let effective_start_cycle = if self.warm_restart {
+            self.settings.start_cycle.min(3)
+        } else {
+            self.settings.start_cycle
+        };
+        let startup = one_based_cycle < effective_start_cycle;
         let periodic_linear = self
             .periodic_pulay
             .is_some_and(|policy| one_based_cycle % policy.interval() != 0);
         if startup || periodic_linear {
             let damping = if startup {
-                self.settings.simple_damping
+                if self.warm_restart {
+                    0.72
+                } else {
+                    self.settings.simple_damping
+                }
             } else {
                 self.periodic_pulay.expect("periodic linear step").mixing()
             };

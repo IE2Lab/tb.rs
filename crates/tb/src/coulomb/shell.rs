@@ -583,6 +583,10 @@ impl ShellCoulombCache {
         let alpha2 = alpha * alpha;
         let sqrtpi = PI.sqrt();
         let rcut = model.charge.rcut;
+        // Beyond both `rcut` (where fsmooth=dsmooth=0) and `alpha*r > sqrt(45) ≈ 6.71`
+        // (where erf(alpha*r)==1.0 in f64 and exp(-alpha^2*r^2) < 3e-20), the
+        // direct-space Ewald derivative `atmp - inv_r3` is identically negligible.
+        let direct_skip_r2 = (rcut * rcut).max(45.0 / alpha2);
         let ws = &geometry.ws;
         let positions: Vec<[f64; 3]> = structure
             .positions
@@ -850,7 +854,7 @@ impl ShellCoulombCache {
                         for &t in &dtrans_vecs {
                             let vec = [rij[0] + t[0], rij[1] + t[1], rij[2] + t[2]];
                             let r2 = dot3(vec, vec);
-                            if r2 < EWD_TOL * EWD_TOL {
+                            if r2 < EWD_TOL * EWD_TOL || r2 > direct_skip_r2 {
                                 continue;
                             }
                             let r1 = r2.sqrt();
@@ -1067,7 +1071,7 @@ impl ShellCoulombCache {
                     for &t in &dtrans_vecs {
                         let vec = [rij[0] + t[0], rij[1] + t[1], rij[2] + t[2]];
                         let r2 = dot3(vec, vec);
-                        if r2 < EWD_TOL * EWD_TOL {
+                        if r2 < EWD_TOL * EWD_TOL || r2 > direct_skip_r2 {
                             continue;
                         }
                         let r1 = r2.sqrt();
@@ -2757,6 +2761,7 @@ fn build_amat_3d<'a>(
         .collect();
     let radial = EffectiveCoulombRadialKernel::new(gexp, model.charge.hubbard_screening);
     let blocks = ShellHubbardBlocks::new(hubbard, atom_types);
+    let direct_skip_r2 = (rcut * rcut).max(45.0 / (alpha * alpha));
 
     let mut amat = Array2::zeros((basis.nsh, basis.nsh));
     let row_work: Vec<usize> = (0..nat)
@@ -2808,7 +2813,7 @@ fn build_amat_3d<'a>(
                         for &t in &dtrans_vecs {
                             let vec = [rij[0] + t[0], rij[1] + t[1], rij[2] + t[2]];
                             let r2 = dot3(vec, vec);
-                            if r2 < EWD_TOL * EWD_TOL {
+                            if r2 < EWD_TOL * EWD_TOL || r2 > direct_skip_r2 {
                                 continue;
                             }
                             let r = r2.sqrt();
@@ -2849,7 +2854,7 @@ fn build_amat_3d<'a>(
                     for &t in &dtrans_vecs {
                         let vec = [rij[0] + t[0], rij[1] + t[1], rij[2] + t[2]];
                         let r2 = dot3(vec, vec);
-                        if r2 < EWD_TOL * EWD_TOL {
+                        if r2 < EWD_TOL * EWD_TOL || r2 > direct_skip_r2 {
                             continue;
                         }
                         let r = r2.sqrt();

@@ -1106,6 +1106,9 @@ pub fn gxtb_h0_anisotropy_field_gradient(
                 let zj = atomic_numbers[jat];
                 let pair_scale = gxtb_h0_anisotropy_pair_scale(zi, zj)?;
                 let reference_distance = gxtb_h0_anisotropy_reference_distance(zi, zj)?;
+                let pair_max = (reference_distance + 6.5 / GXTB_H0_ANISOTROPY_STEEPNESS)
+                    .min(GXTB_H0_ANISOTROPY_CUTOFF);
+                let pair_cutoff2 = (pair_max * pair_max).min(cutoff2);
                 let adjoint_difference = [
                     field_adjoint[[jat, 0]] - fi[0],
                     field_adjoint[[jat, 1]] - fi[1],
@@ -1117,7 +1120,7 @@ pub fn gxtb_h0_anisotropy_field_gradient(
                 for &t in &trans_vecs {
                     let rvec = [dx - t[0], dy - t[1], dz - t[2]];
                     let r2 = rvec[0] * rvec[0] + rvec[1] * rvec[1] + rvec[2] * rvec[2];
-                    if r2 <= Real::EPSILON || r2 > cutoff2 {
+                    if r2 <= Real::EPSILON || r2 > pair_cutoff2 {
                         continue;
                     }
                     let distance = r2.sqrt();

@@ -504,6 +504,21 @@ impl AcpModel {
                     "periodic ACP coefficient derivative layout changed".into(),
                 ));
             }
+            for (ao_atom, group) in groups.iter().enumerate() {
+                for (local_shell, deriv) in group.iter().enumerate() {
+                    let ao = acp_ao_shell_cgto(basis, ao_atom, local_shell)?;
+                    if deriv.angular != ao.angular
+                        || deriv.nprim != ao.nprim
+                        || deriv.exponents != ao.exponents
+                        || deriv.coefficients.len() != ao.coefficients.len()
+                    {
+                        return Err(Error::InvalidInput(
+                            "direct overlap derivative contraction needs identical right-hand primitive exponents and angular momentum"
+                                .into(),
+                        ));
+                    }
+                }
+            }
         }
         let projected = source.project_density(density)?;
         let channels = self.auxiliary_channels(structure)?;
@@ -588,7 +603,10 @@ impl AcpModel {
                                     "periodic ACP response angular extent is unsupported".into(),
                                 ));
                             }
-                            let mut weights_loaded = false;
+                            let mut precomputed_weights: Option<
+                                ::integral::tblite::overlap::PrecomputedOverlapCartWeights,
+                            > = None;
+                            let deriv_ao = derivative_cgtos.map(|g| &g[ao_atom][local_shell]);
                             for &(v, r2) in &active_images {
                                 if r2 > pair_max_r2 {
                                     continue;
@@ -596,42 +614,41 @@ impl AcpModel {
                                 if acp_cgto_pair_fully_screened(&channel.cgto, ao, r2, basis.intcut) {
                                     continue;
                                 }
-                                if !weights_loaded {
-                                    let iao = basis.iao_sh[shell];
-                                    for a in 0..naux_channel {
-                                        let w_aux = 2.0 * source.weights[aux_offset + a];
-                                        for m in 0..nao {
-                                            weights[a * nao + m] =
-                                                w_aux * projected[[iao + m, aux_offset + a]];
-                                        }
-                                    }
-                                    weights_loaded = true;
-                                }
-                                let g = if let Some(groups) = derivative_cgtos {
-                                    let (g, b) = overlap_grad_and_right_coefficient_derivative_weighted_contract_cgto(
-                                        &channel.cgto,
-                                        ao,
-                                        &groups[ao_atom][local_shell],
-                                        r2,
-                                        &v,
-                                        basis.intcut,
-                                        &weights[..count],
-                                    )?;
-                                    basis_response[ao_atom] += b;
-                                    g
-                                } else {
-                                    let (_, derivative) =
-                                        overlap_grad_cgto(&channel.cgto, ao, r2, &v, basis.intcut);
-                                    let mut g = [0.0; 3];
-                                    for d in 0..3 {
+                                let cart_weights = match precomputed_weights.as_ref() {
+                                    Some(w) => w,
+                                    None => {
+                                        let iao = basis.iao_sh[shell];
                                         for a in 0..naux_channel {
+                                            let w_aux = 2.0 * source.weights[aux_offset + a];
                                             for m in 0..nao {
-                                                g[d] += weights[a * nao + m] * derivative[d][[a, m]];
+                                                weights[a * nao + m] =
+                                                    w_aux * projected[[iao + m, aux_offset + a]];
                                             }
                                         }
+                                        let built = ::integral::tblite::overlap::PrecomputedOverlapCartWeights::from_spherical(
+                                            channel.cgto.angular,
+                                            ao.angular,
+                                            &weights[..count],
+                                        )
+                                        .map_err(Error::InvalidInput)?;
+                                        precomputed_weights.insert(built)
                                     }
-                                    g
                                 };
+                                if cart_weights.is_empty() {
+                                    break;
+                                }
+                                let (g, b) = ::integral::tblite::overlap::overlap_grad_and_right_coefficient_derivative_precomputed_contract_cgto(
+                                    &channel.cgto,
+                                    ao,
+                                    deriv_ao,
+                                    r2,
+                                    &v,
+                                    basis.intcut,
+                                    cart_weights,
+                                );
+                                if deriv_ao.is_some() {
+                                    basis_response[ao_atom] += b;
+                                }
                                 for a in 0..3 {
                                     gradient[ao_atom][a] += g[a];
                                     gradient[aux_atom][a] -= g[a];

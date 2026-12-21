@@ -878,38 +878,66 @@ pub fn gxtb_internal_coordination_numbers(
     }
 
     let cutoff2 = INTERNAL_CN_CUTOFF * INTERNAL_CN_CUTOFF;
-    let mut coordination_numbers = Array1::zeros(structure.natoms);
-    let ntranslations = translations.nrows().max(1);
+    let nat = structure.natoms;
+    let positions: Vec<[Real; 3]> = structure
+        .positions
+        .iter()
+        .map(|p| [p.x, p.y, p.z])
+        .collect();
+    let trans_vecs: Vec<[Real; 3]> = if translations.nrows() == 0 {
+        vec![[0.0, 0.0, 0.0]]
+    } else {
+        (0..translations.nrows())
+            .map(|r| [translations[[r, 0]], translations[[r, 1]], translations[[r, 2]]])
+            .collect()
+    };
+    let ntrans = trans_vecs.len();
+    let skip_scale = 1.0 + 7.0 / INTERNAL_CN_KCN;
 
-    for iat in 0..structure.natoms {
-        let position_i = structure.positions[iat];
-        for jat in 0..=iat {
-            let position_j = structure.positions[jat];
-            let covalent_radius = radii[iat] + radii[jat];
-            for itr in 0..ntranslations {
-                let translation = if translations.nrows() == 0 {
-                    [0.0, 0.0, 0.0]
-                } else {
-                    [
-                        translations[[itr, 0]],
-                        translations[[itr, 1]],
-                        translations[[itr, 2]],
-                    ]
-                };
-                let dx = position_i.x - position_j.x - translation[0];
-                let dy = position_i.y - position_j.y - translation[1];
-                let dz = position_i.z - position_j.z - translation[2];
-                let r2 = dx * dx + dy * dy + dz * dz;
-                if r2 > cutoff2 || r2 < INTERNAL_CN_EPSILON {
-                    continue;
+    let row_work: Vec<usize> = (0..nat).map(|i| (i + 1) * ntrans).collect();
+    let total_work: usize = row_work.iter().sum();
+    let chunks = crate::parallel::balanced_ranges(&row_work, 64);
+    let workers = crate::parallel::thread_count(chunks.len(), total_work, 1 << 13);
+
+    let parts: Vec<Vec<Real>> = crate::parallel::map_dynamic(chunks, workers, |_, range| {
+        let mut loc_cn = vec![0.0 as Real; range.end];
+        for iat in range {
+            let pi = positions[iat];
+            let ri = radii[iat];
+            for jat in 0..=iat {
+                let pj = positions[jat];
+                let covalent_radius = ri + radii[jat];
+                let pair_max = (covalent_radius * skip_scale).min(INTERNAL_CN_CUTOFF);
+                let pair_max2 = (pair_max * pair_max).min(cutoff2);
+                let dx0 = pi[0] - pj[0];
+                let dy0 = pi[1] - pj[1];
+                let dz0 = pi[2] - pj[2];
+                let mut pair_sum = 0.0;
+                for &t in &trans_vecs {
+                    let dx = dx0 - t[0];
+                    let dy = dy0 - t[1];
+                    let dz = dz0 - t[2];
+                    let r2 = dx * dx + dy * dy + dz * dz;
+                    if r2 > pair_max2 || r2 < INTERNAL_CN_EPSILON {
+                        continue;
+                    }
+                    pair_sum += gxtb_internal_erf_count(r2.sqrt(), covalent_radius);
                 }
-
-                let count = gxtb_internal_erf_count(r2.sqrt(), covalent_radius);
-                coordination_numbers[iat] += count;
-                if iat != jat {
-                    coordination_numbers[jat] += count;
+                if pair_sum != 0.0 {
+                    loc_cn[iat] += pair_sum;
+                    if iat != jat {
+                        loc_cn[jat] += pair_sum;
+                    }
                 }
             }
+        }
+        loc_cn
+    });
+
+    let mut coordination_numbers = Array1::zeros(nat);
+    for part in parts {
+        for (atom, &val) in part.iter().enumerate() {
+            coordination_numbers[atom] += val;
         }
     }
 
@@ -1003,72 +1031,205 @@ fn gxtb_internal_coordination_derivative_parts(
 
     let n = structure.natoms;
     let cutoff2 = INTERNAL_CN_CUTOFF * INTERNAL_CN_CUTOFF;
-    let ntranslations = translations.nrows().max(1);
-    let mut cn = Array1::zeros(n);
+    let positions: Vec<[Real; 3]> = structure
+        .positions
+        .iter()
+        .map(|p| [p.x, p.y, p.z])
+        .collect();
+    let trans_vecs: Vec<[Real; 3]> = if translations.nrows() == 0 {
+        vec![[0.0, 0.0, 0.0]]
+    } else {
+        (0..translations.nrows())
+            .map(|r| [translations[[r, 0]], translations[[r, 1]], translations[[r, 2]]])
+            .collect()
+    };
+    let ntrans = trans_vecs.len();
+    let skip_scale = 1.0 + 7.0 / INTERNAL_CN_KCN;
     let molecular = structure.periodic == mctc::io::PeriodicBoundary::None;
-    let mut pairs = molecular.then(|| vec![Vec::new(); n]);
-    let mut dcndr = (!molecular).then(|| Array3::zeros((3, n, n)));
-    let mut dcnd_l = Array3::zeros((3, 3, n));
 
-    for iat in 0..n {
-        let position_i = structure.positions[iat];
-        for jat in 0..=iat {
-            let position_j = structure.positions[jat];
-            let covalent_radius = radii[iat] + radii[jat];
-            for itr in 0..ntranslations {
-                let translation = if translations.nrows() == 0 {
-                    [0.0, 0.0, 0.0]
-                } else {
-                    [
-                        translations[[itr, 0]],
-                        translations[[itr, 1]],
-                        translations[[itr, 2]],
-                    ]
-                };
-                let dx = position_i.x - position_j.x - translation[0];
-                let dy = position_i.y - position_j.y - translation[1];
-                let dz = position_i.z - position_j.z - translation[2];
-                let r2 = dx * dx + dy * dy + dz * dz;
-                if r2 > cutoff2 || r2 < INTERNAL_CN_EPSILON {
-                    continue;
-                }
+    let row_work: Vec<usize> = (0..n).map(|i| (i + 1) * ntrans).collect();
+    let total_work: usize = row_work.iter().sum();
+    let chunks = crate::parallel::balanced_ranges(&row_work, 64);
+    let workers = crate::parallel::thread_count(chunks.len(), total_work, 1 << 13);
 
-                let r = r2.sqrt();
-                let count = gxtb_internal_erf_count(r, covalent_radius);
-                let dcn_dr = gxtb_internal_erf_count_derivative(r, covalent_radius);
-                let countd = if r > 1.0e-10 {
-                    [dcn_dr * dx / r, dcn_dr * dy / r, dcn_dr * dz / r]
-                } else {
-                    [0.0; 3]
-                };
-
-                cn[iat] += count;
-                if iat != jat {
-                    cn[jat] += count;
-                }
-
-                if let Some(rows) = &mut pairs {
-                    if iat != jat && countd != [0.0; 3] {
-                        rows[iat].push((jat, countd));
-                    }
-                } else if let Some(dense) = &mut dcndr {
-                    for cart in 0..3 {
-                        dense[[cart, iat, iat]] += countd[cart];
-                        dense[[cart, jat, jat]] -= countd[cart];
-                        dense[[cart, iat, jat]] += countd[cart];
-                        dense[[cart, jat, iat]] -= countd[cart];
-                    }
-                }
-
-                let rij = [dx, dy, dz];
-                for row in 0..3 {
-                    for col in 0..3 {
-                        let sigma = countd[row] * rij[col];
-                        dcnd_l[[row, col, iat]] += sigma;
-                        if iat != jat {
-                            dcnd_l[[row, col, jat]] += sigma;
+    if molecular {
+        let mut cn = Array1::zeros(n);
+        let mut pairs = vec![Vec::new(); n];
+        let mut dcnd_l = Array3::zeros((3, 3, n));
+        let parts: Vec<(Vec<Real>, Vec<(usize, Vec<(usize, [Real; 3])>)>, Vec<[[Real; 3]; 3]>)> =
+            crate::parallel::map_dynamic(chunks, workers, |_, range| {
+                let mut loc_cn = vec![0.0 as Real; range.end];
+                let mut loc_pairs = Vec::with_capacity(range.len());
+                let mut loc_l = vec![[[0.0 as Real; 3]; 3]; range.end];
+                for iat in range {
+                    let pi = positions[iat];
+                    let ri = radii[iat];
+                    let mut row_pairs = Vec::new();
+                    for jat in 0..=iat {
+                        let pj = positions[jat];
+                        let covalent_radius = ri + radii[jat];
+                        let pair_max = (covalent_radius * skip_scale).min(INTERNAL_CN_CUTOFF);
+                        let pair_max2 = (pair_max * pair_max).min(cutoff2);
+                        let dx0 = pi[0] - pj[0];
+                        let dy0 = pi[1] - pj[1];
+                        let dz0 = pi[2] - pj[2];
+                        for &t in &trans_vecs {
+                            let dx = dx0 - t[0];
+                            let dy = dy0 - t[1];
+                            let dz = dz0 - t[2];
+                            let r2 = dx * dx + dy * dy + dz * dz;
+                            if r2 > pair_max2 || r2 < INTERNAL_CN_EPSILON {
+                                continue;
+                            }
+                            let r = r2.sqrt();
+                            let count = gxtb_internal_erf_count(r, covalent_radius);
+                            let dcn_dr = gxtb_internal_erf_count_derivative(r, covalent_radius);
+                            let countd = if r > 1.0e-10 {
+                                let inv_r = dcn_dr / r;
+                                [inv_r * dx, inv_r * dy, inv_r * dz]
+                            } else {
+                                [0.0; 3]
+                            };
+                            loc_cn[iat] += count;
+                            if iat != jat {
+                                loc_cn[jat] += count;
+                                if countd != [0.0; 3] {
+                                    row_pairs.push((jat, countd));
+                                }
+                            }
+                            let rij = [dx, dy, dz];
+                            for row in 0..3 {
+                                for col in 0..3 {
+                                    let sigma = countd[row] * rij[col];
+                                    loc_l[iat][row][col] += sigma;
+                                    if iat != jat {
+                                        loc_l[jat][row][col] += sigma;
+                                    }
+                                }
+                            }
                         }
                     }
+                    loc_pairs.push((iat, row_pairs));
+                }
+                (loc_cn, loc_pairs, loc_l)
+            });
+        for (loc_cn, loc_pairs, loc_l) in parts {
+            for (atom, &v) in loc_cn.iter().enumerate() {
+                cn[atom] += v;
+            }
+            for (iat, row) in loc_pairs {
+                pairs[iat] = row;
+            }
+            for (atom, mat) in loc_l.iter().enumerate() {
+                for row in 0..3 {
+                    for col in 0..3 {
+                        dcnd_l[[row, col, atom]] += mat[row][col];
+                    }
+                }
+            }
+        }
+        return Ok((
+            cn,
+            InternalCoordinationDerivatives {
+                pairs: Some(pairs),
+                cartesian: std::sync::OnceLock::new(),
+                lattice: dcnd_l,
+            },
+        ));
+    }
+
+    // Periodic path: accumulate sparse per-pair Cartesian totals (iat, jat, sum_countd)
+    // in parallel, then scatter into dense (3, n, n) dcndr and (3, 3, n) dcnd_l.
+    let parts: Vec<(Vec<Real>, Vec<(usize, usize, [Real; 3])>, Vec<[[Real; 3]; 3]>)> =
+        crate::parallel::map_dynamic(chunks, workers, |_, range| {
+            let mut loc_cn = vec![0.0 as Real; range.end];
+            let mut loc_pair_d = Vec::new();
+            let mut loc_l = vec![[[0.0 as Real; 3]; 3]; range.end];
+            for iat in range {
+                let pi = positions[iat];
+                let ri = radii[iat];
+                for jat in 0..=iat {
+                    let pj = positions[jat];
+                    let covalent_radius = ri + radii[jat];
+                    let pair_max = (covalent_radius * skip_scale).min(INTERNAL_CN_CUTOFF);
+                    let pair_max2 = (pair_max * pair_max).min(cutoff2);
+                    let dx0 = pi[0] - pj[0];
+                    let dy0 = pi[1] - pj[1];
+                    let dz0 = pi[2] - pj[2];
+                    let mut sum_count = 0.0;
+                    let mut sum_d = [0.0 as Real; 3];
+                    let mut sum_l = [[0.0 as Real; 3]; 3];
+                    for &t in &trans_vecs {
+                        let dx = dx0 - t[0];
+                        let dy = dy0 - t[1];
+                        let dz = dz0 - t[2];
+                        let r2 = dx * dx + dy * dy + dz * dz;
+                        if r2 > pair_max2 || r2 < INTERNAL_CN_EPSILON {
+                            continue;
+                        }
+                        let r = r2.sqrt();
+                        sum_count += gxtb_internal_erf_count(r, covalent_radius);
+                        let dcn_dr = gxtb_internal_erf_count_derivative(r, covalent_radius);
+                        let countd = if r > 1.0e-10 {
+                            let inv_r = dcn_dr / r;
+                            [inv_r * dx, inv_r * dy, inv_r * dz]
+                        } else {
+                            [0.0; 3]
+                        };
+                        sum_d[0] += countd[0];
+                        sum_d[1] += countd[1];
+                        sum_d[2] += countd[2];
+                        let rij = [dx, dy, dz];
+                        for row in 0..3 {
+                            for col in 0..3 {
+                                sum_l[row][col] += countd[row] * rij[col];
+                            }
+                        }
+                    }
+                    if sum_count != 0.0 {
+                        loc_cn[iat] += sum_count;
+                        if iat != jat {
+                            loc_cn[jat] += sum_count;
+                        }
+                    }
+                    if sum_d != [0.0; 3] {
+                        loc_pair_d.push((iat, jat, sum_d));
+                    }
+                    for row in 0..3 {
+                        for col in 0..3 {
+                            let s = sum_l[row][col];
+                            if s != 0.0 {
+                                loc_l[iat][row][col] += s;
+                                if iat != jat {
+                                    loc_l[jat][row][col] += s;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            (loc_cn, loc_pair_d, loc_l)
+        });
+
+    let mut cn = Array1::zeros(n);
+    let mut dcndr = Array3::zeros((3, n, n));
+    let mut dcnd_l = Array3::zeros((3, 3, n));
+    for (loc_cn, loc_pair_d, loc_l) in parts {
+        for (atom, &v) in loc_cn.iter().enumerate() {
+            cn[atom] += v;
+        }
+        for (iat, jat, countd) in loc_pair_d {
+            for cart in 0..3 {
+                dcndr[[cart, iat, iat]] += countd[cart];
+                dcndr[[cart, jat, jat]] -= countd[cart];
+                dcndr[[cart, iat, jat]] += countd[cart];
+                dcndr[[cart, jat, iat]] -= countd[cart];
+            }
+        }
+        for (atom, mat) in loc_l.iter().enumerate() {
+            for row in 0..3 {
+                for col in 0..3 {
+                    dcnd_l[[row, col, atom]] += mat[row][col];
                 }
             }
         }
@@ -1077,8 +1238,8 @@ fn gxtb_internal_coordination_derivative_parts(
     Ok((
         cn,
         InternalCoordinationDerivatives {
-            pairs,
-            cartesian: dcndr.map(std::sync::OnceLock::from).unwrap_or_default(),
+            pairs: None,
+            cartesian: std::sync::OnceLock::from(dcndr),
             lattice: dcnd_l,
         },
     ))

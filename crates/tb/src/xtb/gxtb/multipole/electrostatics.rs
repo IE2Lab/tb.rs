@@ -1140,16 +1140,15 @@ impl Electrostatics {
             ewald_asymptote_d2,
             self.periodic_derivative_convention(),
             move |distance, reference_distance| {
-                let values = damping.damping_values(distance, reference_distance);
                 (
-                    values.f3,
+                    aes_damping_value_fast(damping.k3, damping.k3s, distance, reference_distance),
                     aes_damping_distance_derivative(
                         damping.k3,
                         damping.k3s,
                         distance,
                         reference_distance,
                     ),
-                    values.f5,
+                    aes_damping_value_fast(damping.k5, damping.k5s, distance, reference_distance),
                     aes_damping_distance_derivative(
                         damping.k5,
                         damping.k5s,

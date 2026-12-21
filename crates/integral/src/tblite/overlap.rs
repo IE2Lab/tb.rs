@@ -944,6 +944,188 @@ pub fn overlap_grad_and_right_coefficient_derivative_cgto(
     Ok((overlap, gradient, coefficient_derivative))
 }
 
+/// Stack-allocated sparse Cartesian AO-pair weights `W_cart = T_j^T W_sph T_i`
+/// ready for repeated image-loop contractions without re-running the spherical
+/// back-transform or Cartesian exponent table lookups.
+#[derive(Debug, Clone)]
+pub struct PrecomputedOverlapCartWeights {
+    lj: usize,
+    li: usize,
+    len: usize,
+    terms: [([usize; 3], [usize; 3], Real); MLAO[4] * MLAO[4]],
+}
+
+impl PrecomputedOverlapCartWeights {
+    /// Back-transform a row-major spherical weight block `[MSAO[lj], MSAO[li]]`
+    /// and compact its nonzero Cartesian monomial entries.
+    pub fn from_spherical(lj: usize, li: usize, spherical_weights: &[Real]) -> Result<Self, String> {
+        if !is_supported_trafo_moment(lj) || !is_supported_trafo_moment(li) {
+            return Err(format!(
+                "precomputed Cartesian contraction supports moments through g, got l_j={lj} l_i={li}"
+            ));
+        }
+        let spherical_count = MSAO[lj] * MSAO[li];
+        if spherical_weights.len() != spherical_count {
+            return Err(format!(
+                "precomputed Cartesian contraction needs {spherical_count} spherical weights, got {}",
+                spherical_weights.len()
+            ));
+        }
+        let cart_rows = MLAO[lj];
+        let cart_cols = MLAO[li];
+        let cart_count = cart_rows * cart_cols;
+        let mut cart = [0.0; MLAO[4] * MLAO[4]];
+        transform0_back_row_major_into(lj, li, spherical_weights, &mut cart[..cart_count]);
+        let mut terms = [([0usize; 3], [0usize; 3], 0.0); MLAO[4] * MLAO[4]];
+        let mut len = 0usize;
+        for mli in 0..cart_cols {
+            let li_xyz = [
+                LX[0][mli + LMAP[li]],
+                LX[1][mli + LMAP[li]],
+                LX[2][mli + LMAP[li]],
+            ];
+            for mlj in 0..cart_rows {
+                let w = cart[mlj * cart_cols + mli];
+                if w == 0.0 {
+                    continue;
+                }
+                let lj_xyz = [
+                    LX[0][mlj + LMAP[lj]],
+                    LX[1][mlj + LMAP[lj]],
+                    LX[2][mlj + LMAP[lj]],
+                ];
+                terms[len] = (lj_xyz, li_xyz, w);
+                len += 1;
+            }
+        }
+        Ok(Self { lj, li, len, terms })
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn angular_momenta(&self) -> (usize, usize) {
+        (self.lj, self.li)
+    }
+
+    #[inline]
+    pub fn terms(&self) -> &[([usize; 3], [usize; 3], Real)] {
+        &self.terms[..self.len]
+    }
+}
+
+/// Fill even 1D Gaussian overlap moments `s1d[0..count]` for exponent `eab` (`oab = 1/eab`).
+#[inline]
+pub(crate) fn fill_overlap_1d_even(s1d: &mut [Real], count: usize, oab: Real) {
+    let half_oab = 0.5 * oab;
+    let mut val = 1.0;
+    let mut odd = 1.0;
+    for moment in 0..count {
+        if moment & 1 == 0 {
+            s1d[moment] = val;
+            val *= odd * half_oab;
+            odd += 2.0;
+        } else {
+            s1d[moment] = 0.0;
+        }
+    }
+}
+
+/// Contract an overlap gradient and optional right-hand contraction-coefficient
+/// derivative directly against pre-transformed Cartesian AO-pair weights.
+///
+/// Algebraically identical to [`overlap_grad_and_right_coefficient_derivative_weighted_contract_cgto`]
+/// when both spherical weight blocks are equal, while hoisting the spherical
+/// back-transform and Cartesian index decoding out of periodic image loops.
+#[inline]
+pub fn overlap_grad_and_right_coefficient_derivative_precomputed_contract_cgto(
+    cgto_j: &Cgto,
+    cgto_i: &Cgto,
+    derivative_cgto_i: Option<&Cgto>,
+    r2: Real,
+    vec: &[Real; 3],
+    intcut: Real,
+    weights: &PrecomputedOverlapCartWeights,
+) -> ([Real; 3], Real) {
+    if weights.is_empty() {
+        return ([0.0; 3], 0.0);
+    }
+    debug_assert_eq!(weights.lj, cgto_j.angular);
+    debug_assert_eq!(weights.li, cgto_i.angular);
+    let terms = weights.terms();
+    let mut gradient_adjoint = [0.0; 3];
+    let mut coefficient_adjoint = 0.0;
+    let mut v1d_table = [[[0.0; MAXL + 1]; MAXL + 1]; 3];
+    let mut g1d_table = [[[0.0; MAXL + 1]; MAXL + 1]; 3];
+    let s1d_count = cgto_i.angular + cgto_j.angular + 2;
+    let exp_i = &cgto_i.exponents[..cgto_i.nprim];
+    let coeff_i = &cgto_i.coefficients[..cgto_i.nprim];
+    let dcoeff_i = derivative_cgto_i.map(|d| &d.coefficients[..cgto_i.nprim]);
+    let exp_j = &cgto_j.exponents[..cgto_j.nprim];
+    let coeff_j = &cgto_j.coefficients[..cgto_j.nprim];
+
+    for ip in 0..cgto_i.nprim {
+        let ai = exp_i[ip];
+        let ci = coeff_i[ip];
+        let dci = dcoeff_i.map_or(0.0, |c| c[ip]);
+        for jp in 0..cgto_j.nprim {
+            let aj = exp_j[jp];
+            let eab = ai + aj;
+            let oab: Real = 1.0 / eab;
+            let est = ai * aj * r2 * oab;
+            if est > intcut {
+                continue;
+            }
+            let pre = (-est).exp() * SQRT_PI3 * oab.sqrt().powi(3);
+            let rpi = [-vec[0] * aj * oab, -vec[1] * aj * oab, -vec[2] * aj * oab];
+            let rpj = [vec[0] * ai * oab, vec[1] * ai * oab, vec[2] * ai * oab];
+            let mut s1d = [0.0; MAXL2 + 2];
+            fill_overlap_1d_even(&mut s1d, s1d_count, oab);
+            let cj_pre = coeff_j[jp] * pre;
+            let gradient_cc = ci * cj_pre;
+            let coefficient_cc = dci * cj_pre;
+
+            for k in 0..3 {
+                overlap_axis::<true>(
+                    rpj[k], rpi[k], ai, cgto_j.angular, cgto_i.angular, &s1d,
+                    |j, i, v, g| {
+                        v1d_table[k][j][i] = v;
+                        g1d_table[k][j][i] = g;
+                    },
+                );
+            }
+
+            let mut val_sum = 0.0;
+            let mut gx_sum = 0.0;
+            let mut gy_sum = 0.0;
+            let mut gz_sum = 0.0;
+            for &(lj, li, w) in terms {
+                let vx = v1d_table[0][lj[0]][li[0]];
+                let vy = v1d_table[1][lj[1]][li[1]];
+                let vz = v1d_table[2][lj[2]][li[2]];
+                let gx = g1d_table[0][lj[0]][li[0]];
+                let gy = g1d_table[1][lj[1]][li[1]];
+                let gz = g1d_table[2][lj[2]][li[2]];
+                val_sum += w * (vx * vy * vz);
+                gx_sum += w * (gx * vy * vz);
+                gy_sum += w * (vx * gy * vz);
+                gz_sum += w * (vx * vy * gz);
+            }
+            if derivative_cgto_i.is_some() {
+                coefficient_adjoint += coefficient_cc * val_sum;
+            }
+            gradient_adjoint[0] += gradient_cc * gx_sum;
+            gradient_adjoint[1] += gradient_cc * gy_sum;
+            gradient_adjoint[2] += gradient_cc * gz_sum;
+        }
+    }
+
+    (gradient_adjoint, coefficient_adjoint)
+}
+
 /// Contract an overlap gradient and a right-hand contraction-coefficient
 /// derivative directly with spherical AO-pair weights.
 ///
@@ -1883,6 +2065,118 @@ pub fn shell_norm_and_derivative(
         change += tj * grad;
     });
     (norm, 2.0 * change)
+}
+
+/// Back-transform one row-major spherical AO-pair weight block into Cartesian AO-pair weights.
+///
+/// If the forward transform is `S = T_j C T_i^T`, this computes the exact
+/// dual weights `W_cart = T_j^T W_sph T_i` for direct Cartesian contraction.
+pub fn transform0_back_row_major_into(
+    lj: usize,
+    li: usize,
+    sphr: &[Real],
+    cart: &mut [Real],
+) {
+    debug_assert!(
+        is_supported_trafo_moment(li) && is_supported_trafo_moment(lj),
+        "unsupported spherical-to-Cartesian angular momentum"
+    );
+
+    let rows = MSAO[lj];
+    let cols = MSAO[li];
+    let cart_rows = MLAO[lj];
+    let cart_cols = MLAO[li];
+    debug_assert_eq!(sphr.len(), rows * cols);
+    debug_assert_eq!(cart.len(), cart_rows * cart_cols);
+
+    if lj <= 2 && li <= 2 {
+        match (li, lj) {
+            (0 | 1, 0 | 1) => {
+                cart.copy_from_slice(sphr);
+            }
+            (0 | 1, 2) => {
+                cart.fill(0.0);
+                let s3: Real = 3.0f64.sqrt();
+                let s3_4: Real = s3 * 0.5;
+                let mut j_idx = [0usize; 3];
+                let mut j_coeff = [0.0; 3];
+                for js in 0..5 {
+                    let nj = fill_d_trafo_terms(js, s3, s3_4, &mut j_idx, &mut j_coeff);
+                    for is in 0..cols {
+                        let weight = sphr[js * cols + is];
+                        if weight == 0.0 {
+                            continue;
+                        }
+                        for jt in 0..nj {
+                            cart[j_idx[jt] * cart_cols + is] += j_coeff[jt] * weight;
+                        }
+                    }
+                }
+            }
+            (2, 0 | 1) => {
+                cart.fill(0.0);
+                let s3: Real = 3.0f64.sqrt();
+                let s3_4: Real = s3 * 0.5;
+                let mut i_idx = [0usize; 3];
+                let mut i_coeff = [0.0; 3];
+                for js in 0..rows {
+                    for is in 0..5 {
+                        let weight = sphr[js * cols + is];
+                        if weight == 0.0 {
+                            continue;
+                        }
+                        let ni = fill_d_trafo_terms(is, s3, s3_4, &mut i_idx, &mut i_coeff);
+                        for it in 0..ni {
+                            cart[js * cart_cols + i_idx[it]] += i_coeff[it] * weight;
+                        }
+                    }
+                }
+            }
+            (2, 2) => {
+                cart.fill(0.0);
+                let s3: Real = 3.0f64.sqrt();
+                let s3_4: Real = s3 * 0.5;
+                let mut j_idx = [0usize; 3];
+                let mut j_coeff = [0.0; 3];
+                let mut i_idx = [0usize; 3];
+                let mut i_coeff = [0.0; 3];
+                for js in 0..5 {
+                    let nj = fill_d_trafo_terms(js, s3, s3_4, &mut j_idx, &mut j_coeff);
+                    for is in 0..5 {
+                        let weight = sphr[js * cols + is];
+                        if weight == 0.0 {
+                            continue;
+                        }
+                        let ni = fill_d_trafo_terms(is, s3, s3_4, &mut i_idx, &mut i_coeff);
+                        for jt in 0..nj {
+                            let jc = j_idx[jt];
+                            let tj = j_coeff[jt];
+                            for it in 0..ni {
+                                cart[jc * cart_cols + i_idx[it]] += tj * i_coeff[it] * weight;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => unreachable!("SPD back-transform only supports l <= 2"),
+        }
+        return;
+    }
+
+    cart.fill(0.0);
+    for js in 0..rows {
+        for is in 0..cols {
+            let weight = sphr[js * cols + is];
+            if weight == 0.0 {
+                continue;
+            }
+            for_each_trafo_term(lj, js, |jc, tj| {
+                for_each_trafo_term(li, is, |ic, ti| {
+                    cart[jc * cart_cols + ic] += tj * ti * weight;
+                });
+            });
+        }
+    }
 }
 
 /// Back-transform two row-major spherical AO-pair weight blocks into Cartesian AO-pair weights.

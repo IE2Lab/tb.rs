@@ -6,7 +6,7 @@ license = "MIT"
 description = "Accepted density buffers shared between electronic producers and field consumers"
 
 [dependencies]
-wgpu = { package = "atomli-gpu-hal", path = "../../../../qc.rs/crates/gpu-hal", default-features = false, features = ["std"] }
+wgpu = { package = "atomli-gpu-hal", path = "/Users/riteshk/.gemini/antigravity/brain/d4090442-72d2-41be-96fb-2c1b19bfdd3a/scratch/qc-stub/gpu-hal", default-features = false, features = ["std"] }
 
 [features]
 default = []

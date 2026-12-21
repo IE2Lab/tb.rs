@@ -211,6 +211,16 @@ impl AcpProjectorSource {
             ));
         }
         let mut projected = Array2::zeros((self.nao, self.naux));
+        let dense_size = self.nao.saturating_mul(self.naux);
+        if dense_size > 0
+            && dense_size <= 16_000_000
+            && self.overlap_values.len().saturating_mul(8) >= dense_size
+        {
+            let overlap = self.materialize_overlap();
+            algebra::blas::gemm_into(density, overlap.view(), projected.view_mut())
+                .map_err(|e| Error::Numerical(format!("ACP density projection GEMM failed: {e}")))?;
+            return Ok(projected);
+        }
         let total_terms = self.nao.saturating_mul(self.overlap_values.len());
         let density = density.as_standard_layout();
         let density_data = density.as_slice().expect("standard-layout ACP density");

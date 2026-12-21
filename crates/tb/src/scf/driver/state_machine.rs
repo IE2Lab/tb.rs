@@ -366,6 +366,7 @@ fn scf_iterate_with_model<M: ScfIterationPolicy>(
     let mut fock_diis = gxtb_scf_policy.as_ref().map(|policy| {
         let mut mixer = FockDiisMixer::from_policy(basis.nao(), wfn.nspin.max(1), policy);
         mixer.set_periodic_pulay(settings.gxtb_periodic_pulay);
+        mixer.set_warm_restart(reused_restart && settings.gxtb_periodic_pulay.is_none());
         mixer
     });
     let mut kdiis_controller = KdiisOrbitalController::new(settings.kdiis.clone());

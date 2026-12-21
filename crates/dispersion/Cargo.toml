@@ -38,7 +38,7 @@ precompiled-shaders = ["webgpu", "wgpu/spirv", "naga/spv-out"]
 external-shader-pack = ["precompiled-shaders"]
 
 [build-dependencies]
-atomli-shader-build = { path = "../../../qc.rs/crates/shader-build", optional = true }
+atomli-shader-build = { path = "/Users/riteshk/.gemini/antigravity/brain/d4090442-72d2-41be-96fb-2c1b19bfdd3a/scratch/qc-stub/shader-build", optional = true }
 naga = { workspace = true, features = ["spv-in"], optional = true }
 
 [dev-dependencies]
