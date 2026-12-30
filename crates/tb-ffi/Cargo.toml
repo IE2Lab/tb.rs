@@ -1,0 +1,18 @@
+[package]
+name = "tb-ffi"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Lightweight C-ABI FFI bridge for persistent in-memory g-xTB MD sessions"
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mctc = { workspace = true }
+nalgebra = { workspace = true }
+tb = { workspace = true }

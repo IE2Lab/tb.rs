@@ -86,3 +86,5 @@ ref/
 # Vendored Rust sources may legitimately contain a directory named `target`.
 !vendor/**/src/target/
 !vendor/**/src/target/**
+
+output/

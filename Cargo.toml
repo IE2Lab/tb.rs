@@ -6,6 +6,7 @@ members = [
     "crates/dispersion",
     "crates/dftd3",
     "crates/tb",
+    "crates/tb-ffi",
     "crates/tb-core",
     "crates/tb-scf",
     "crates/tb-shaders",
