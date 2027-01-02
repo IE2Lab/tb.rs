@@ -1,0 +1,18 @@
+[package]
+name = "atomli-gpu-hal"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+default = []
+std = []
+wgsl = []
+spirv = []
+naga-ir = []
+metal = []
+vulkan = []
+webgpu = []
+
+[lints]
+workspace = true
